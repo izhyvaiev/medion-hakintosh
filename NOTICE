@@ -1,0 +1,16 @@
+medion-hakintosh: patches, scripts and notes for the MEDION 14 S1 Elite
+
+The scripts, tests and documents here are MIT licensed. A patch follows the licence of the file it changes, and new files
+inside the patches carry their own SPDX line.
+
+Built on the work of others. None of their code is copied here except the lines a patch needs as context:
+  sqlsec/Snapdragon-Hackintosh (MIT)          the whole port: kernel patches, drivers, tools
+  brucekomike/hackintosh-sfa14-x1e            port to the Acer SFA14-11, nearly the same hardware. It has no licence file, so its
+                                              patches are not redistributed; the setup script downloads them from the author
+  UniXNU project (UniXNU, DarwinBoot, NativeMetal, Ath12kWifi, ArmDTPlatform, Adreno740) and Droid-VM/macOS-DroidVM
+  AFK-surf/xnulinux                           macOS disk image and CPU graphics
+patches/snapdragon-hackintosh/0005 contains an adaptation of UniXNU/Adreno740 (MIT, Copyright (c) 2026 NativeAdreno contributors).
+patches/kernel/0001 changes files of Apple's open source XNU (APSL 2.0). patches/ath12kwifi changes Ath12kWifi / Linux ath12k sources.
+
+Register sequences and values were taken as facts from public Linux sources and device trees. No Linux code was copied.
+There are no Apple, Qualcomm or Medion files in this repository. Not affiliated with Apple, Qualcomm, Microsoft or Medion.

@@ -1,0 +1,27 @@
+# per-machine identity and disk layout, never commit
+machine.env
+*.env
+# Apple, Qualcomm and Medion files, and everything built from them
+*.macho
+*.macho.*
+*.efi
+*.EFI
+*.ipsw
+*.img
+*.img.zst
+*.mbn
+*.elf
+*.jsn
+*.bin
+*.fw
+*.trustcache
+*.gpuaddon
+*.bundle.tgz
+*.driver.tgz
+apple-local*/
+firmware/
+# logs may hold addresses and serial numbers
+*.log
+*.ips
+results/
+__pycache__/

@@ -42,6 +42,7 @@ Sound block sizes are selectable, because the original fixed lead of 120 ms make
 ## `nativemetal/`
 
 - **0001** Shaders for old macOS versions keep their function names in a separate table (`VALUE_SYMTAB`) that the driver skipped. Telegram crashed at start; 82 of its 82 shaders compile now, before 0.
+  Newer NativeMetal and Snapdragon-Hackintosh (#125) have their own fix, so drop this patch when you update them. Update both together: the project pins a NativeMetal version. Not tested here yet.
 - **0002** The driver's half of patch 0008.
 
 ## `macos-droidvm/`

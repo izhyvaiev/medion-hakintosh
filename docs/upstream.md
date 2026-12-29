@@ -1,3 +1,21 @@
 # What went back to the original projects
 
-This port exists because others published their work. Fixes that are not specific to the Medion are offered back; the list with links follows as they are opened.
+This port exists because others published their work. Fixes that are not specific to the Medion are offered back. All of them were opened as drafts on 29 December 2026: they build on the projects' current code, but were not started on hardware in that form, and the benchmarks that Snapdragon-Hackintosh asks for are missing.
+
+| Offered | Where | Patch here | Difference |
+| --- | --- | --- | --- |
+| USB webcams start and show a picture | [Snapdragon-Hackintosh #185](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/185) | part of 0003 | Without the code for controllers with one interrupter |
+| No black full-screen video | [Snapdragon-Hackintosh #186](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/186) | 0009 | Off by default |
+| OpenGL windows | [Snapdragon-Hackintosh #187](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/187) | 0005 | Off by default |
+| SSD sleep | [Snapdragon-Hackintosh #188](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/188) | part of 0011 | Switched by hand, not by the battery |
+| Wi-Fi power save | [Ath12kWifi #34](https://github.com/UniXNU/Ath12kWifi/pull/34) | ath12kwifi/0001 | |
+| Headphone jack, controllers with one interrupter | [question in issue #189](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/189) | 0006, 0003 | Large, so asked first |
+
+Not offered:
+
+- **Touchpad (0007):** builds on the Acer port, which has no licence. That is the author's to offer.
+- **Old shader names (nativemetal 0001):** NativeMetal already has its own fix.
+- **Protected surfaces (0008, nativemetal 0002), battery clocks (0010), USB waiting (0004), core sleep and clock (kernel):** either only tested on the Medion, or somebody else already has an open pull request for the same thing (#126, #127, #130, #160).
+- **Best fit (macos-droidvm):** only helps this set of drivers.
+
+When you update to a newer version of these projects, check this list first: a patch that was accepted there must not be applied twice.

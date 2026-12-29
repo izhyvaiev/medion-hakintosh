@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stand-in for ssh: runs the command on this Mac, from the home folder. The Snapdragon-Hackintosh "-on-mac" build
+# scripts expect to reach a Mac over ssh; with this folder first in PATH and MAC_HOST=local they build here, and
+# Remote Login can stay off. Any host other than "local" goes to the real ssh.
+args=("$@")
+while [ $# -gt 0 ]; do case $1 in -o) shift 2;; -*) shift;; *) break;; esac; done
+[ "${1:-}" = local ] || exec /usr/bin/ssh "${args[@]}"
+shift
+cd "$HOME" && exec /bin/bash -c "$*"

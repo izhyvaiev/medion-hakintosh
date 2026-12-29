@@ -1,0 +1,13 @@
+#!/bin/bash
+# Stand-in for scp, see ssh in this folder: "local:path" is a path under the home folder of this Mac.
+case " $* " in *" local:"*) ;; *) exec /usr/bin/scp "$@";; esac
+opt=() paths=()
+for a in "$@"; do
+  case $a in
+    local:*) p=${a#local:}; case $p in "~/"*) p=$HOME/${p#"~/"};; /*) ;; *) p=$HOME/$p;; esac; paths+=("$p");;
+    -*r*) opt=(-R);;
+    -*) ;;
+    *) paths+=("$a");;
+  esac
+done
+exec /bin/cp ${opt[@]+"${opt[@]}"} "${paths[@]}"

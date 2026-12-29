@@ -1,0 +1,102 @@
+--- a/platform/ArmDTPlatform/X1ERtc.h
++++ b/platform/ArmDTPlatform/X1ERtc.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Real time from the PMK8550 clock chip (SPMI peripheral 0x61 of PMIC 0, read only through the arbiter's observer channel).
++// The chip only counts seconds; the firmware keeps the offset in its RTCInfo variable, passed here as boot argument x1e-rtc-offset
++// (Unix seconds). Header only, so the logic is tested on a PC.
++#pragma once
++#include <stdint.h>
++namespace x1e_rtc {
++constexpr uint64_t kCore = 0x0C400000ULL, kCnfg = 0x0C42D000ULL, kObsv = 0x0C440000ULL;
++constexpr uint64_t kCoreBytes = 0x3000ULL, kCnfgBytes = 0x4000ULL, kObsvBytes = 0x8000ULL;
++constexpr uint32_t kPpid = 0x061u, kReadReg = 0x48u;   // PMIC 0, peripheral 0x61; read data registers 0x6148..0x614b
++constexpr int64_t kFloor = 1796200000LL, kCeil = 2524608000LL;   // 2026-12-02 .. 2050
++
++// io: core(i), cnfg(i), obsv(i) read a 32-bit word; command(i, v) writes an observer word (with barrier)
++template <class Io> bool readOnce(Io &io, uint32_t ch, uint32_t &out) {
++  for (int i = 0; i < 50000; i++) {
++    if (i == 0) io.command(ch, (1u << 27) | (kReadReg << 4) | 3u);
++    const uint32_t st = io.obsv(ch + 2u);
++    if (st & 1u) { if (st & 0xEu) return false; out = io.obsv(ch + 6u); return true; }
++  }
++  return false;
++}
++template <class Io> bool counter(Io &io, uint32_t &out) {
++  const uint32_t n = io.core(1u) & 0x7FFu;
++  for (uint32_t i = 0; i < n && i < kObsvBytes / 0x20u; i++) {
++    if (((io.core((0x2000u >> 2) + i) >> 8) & 0xFFFu) != kPpid) continue;
++    uint32_t a = 0, b = 0;   // the four bytes are not latched: accept only two readings that agree (or tick by one)
++    for (int t = 0; t < 4; t++)
++      if (readOnce(io, i * 8u, a) && readOnce(io, i * 8u, b) && b - a <= 1u) { out = b; return b != 0u; }
++  }
++  return false;
++}
++inline int64_t unixTime(uint32_t offset, uint32_t count) {
++  const int64_t t = static_cast<int64_t>(offset) + static_cast<int64_t>(count);
++  return offset && t > kFloor && t < kCeil ? t : 0;
++}
++}
+--- a/platform/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/platform/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -14,11 +14,13 @@
+ 
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOLib.h>
+ #include <kern/clock.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSIterator.h>
+ #include <pexpert/pexpert.h>
++#include "X1ERtc.h"
+ 
+ // Observation counters describe actual published nubs, not started drivers.
+ extern "C" {
+@@ -31,6 +33,37 @@
+ volatile uint32_t armdt_platform_device_count = 0;
+ }
+ 
++struct X1ERtcIo {
++  volatile uint32_t *c, *o;
++  uint32_t core (uint32_t i) { return c[i]; }
++  uint32_t obsv (uint32_t i) { return o[i]; }
++  void command (uint32_t i, uint32_t v) { o[i] = v; __asm__ volatile ("dsb sy" ::: "memory"); }
++};
++
++// Unix time from the clock chip, or 0 (no x1e-rtc-offset, no answer, or not believable)
++static long x1eReadClockChip (void)
++{
++  uint32_t offset = 0, count = 0;
++  if (!PE_parse_boot_argn ("x1e-rtc-offset", &offset, sizeof (offset)) || offset == 0) { return 0; }
++  IODeviceMemory *coreMem = IODeviceMemory::withRange (x1e_rtc::kCore, x1e_rtc::kCoreBytes);
++  IODeviceMemory *obsvMem = IODeviceMemory::withRange (x1e_rtc::kObsv, x1e_rtc::kObsvBytes);
++  IOMemoryMap *core = coreMem ? coreMem->map (kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++  IOMemoryMap *obsv = obsvMem ? obsvMem->map (kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++  bool ok = false;
++  if (core != nullptr && obsv != nullptr) {
++    X1ERtcIo io = { reinterpret_cast<volatile uint32_t *> (core->getVirtualAddress ()),
++                    reinterpret_cast<volatile uint32_t *> (obsv->getVirtualAddress ()) };
++    ok = x1e_rtc::counter (io, count);
++  }
++  if (core != nullptr) { core->release (); }
++  if (obsv != nullptr) { obsv->release (); }
++  if (coreMem != nullptr) { coreMem->release (); }
++  if (obsvMem != nullptr) { obsvMem->release (); }
++  const long t = static_cast<long> (x1e_rtc::unixTime (offset, count));
++  IOLog ("[medion-clock] chip %s count=%u offset=%u time=%ld\n", ok ? "read" : "FAILED", count, offset, ok ? t : 0L);
++  return ok ? t : 0;
++}
++
+ class ArmDTPlatform : public IODTPlatformExpert {
+   OSDeclareDefaultStructors (ArmDTPlatform)
+ public:
+@@ -66,6 +99,8 @@
+   uint64_t now = mach_absolute_time ();
+   if (fClockBaseAbs == 0) {
+     fClockBaseAbs = now;
++    const long real = x1eReadClockChip ();
++    if (real != 0) { fClockBaseSecs = real; }
+   }
+   uint64_t ns = 0;
+   absolutetime_to_nanoseconds (now - fClockBaseAbs, &ns);

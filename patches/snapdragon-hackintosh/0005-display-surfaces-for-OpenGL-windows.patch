@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] display: surfaces for OpenGL windows
+
+The accelerator refused the user client types 0 and 0x20, so OpenGL windows (for example FarPlay's video) stayed empty.
+Adapted from UniXNU/Adreno740 (MIT). Off with x1e-gl=0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../stage1-kc/native-display/X1ECpuMetal.cpp  |   5 +
+ tools/stage1-kc/native-display/X1EGlSurface.h | 187 ++++++++++++++++++
+ tools/stage1-kc/native-display/X1EGlTable.h   | 100 ++++++++++
+ 3 files changed, 292 insertions(+)
+ create mode 100644 tools/stage1-kc/native-display/X1EGlSurface.h
+ create mode 100644 tools/stage1-kc/native-display/X1EGlTable.h
+
+diff --git a/tools/stage1-kc/native-display/X1ECpuMetal.cpp b/tools/stage1-kc/native-display/X1ECpuMetal.cpp
+index 4e59285..5f3175f 100644
+--- a/tools/stage1-kc/native-display/X1ECpuMetal.cpp
++++ b/tools/stage1-kc/native-display/X1ECpuMetal.cpp
+@@ -43,6 +43,8 @@ private:
+ 	uint64_t fLastAllocBytes = 0xFFFFFFFFFFFFFFFFULL;
+ };
+ 
++#include "X1EGlSurface.h"
++
+ class X1EAcceleratorChild : public IOService {
+ 	OSDeclareDefaultStructors(X1EAcceleratorChild)
+ };
+@@ -123,6 +125,7 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
+ 	// The GPU bridge's user client (kexts/XnuDrm) hangs off this service: the sandbox's system-graphics rules let
+ 	// processes that draw open user clients of an IOAccelerator ((iokit-connection "IOAccelerator")), whatever their class.
+ 	setProperty("IOUserClientClass", "AGXDeviceUserClient");
++	glPrepare();
+ 	setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+ 	setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+ 	setProperty("NativeSandboxGrantProcess", "*");
+@@ -192,6 +195,8 @@ IOReturn XnuCpuMetalAccelerator::newUserClient(task_t owningTask, void *security
+ 		                                        reinterpret_cast<void *>(static_cast<uintptr_t>(type)),
+ 		                                        handler);
+ 	}
++	if ((type == 0u || type == 0x20u) && gGlTab && owningTask != kernel_task)
++		return glOpen(this, owningTask, securityID, type, properties, handler);
+ 	return IOService::newUserClient(owningTask, securityID, type, properties, handler);
+ }
+ 
+diff --git a/tools/stage1-kc/native-display/X1EGlSurface.h b/tools/stage1-kc/native-display/X1EGlSurface.h
+new file mode 100644
+index 0000000..4a9b9cb
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EGlSurface.h
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: MIT
++// Kernel half of OpenGL windows (connection types 0 and 0x20 of the accelerator). The graphics bundle (NMV2GLDrawable) registers two
++// IOSurface rights here, Apple's IOAccelSurface code asks for them. Adapted from UniXNU/Adreno740, see X1EGlTable.h.
++#pragma once
++#include <IOKit/IOLocks.h>
++#include <string.h>
++#include "X1EGlTable.h"
++
++typedef x1e_gl::Table<OSObject> X1EGlTab;
++static IOLock *gGlLock = nullptr;
++static X1EGlTab *gGlTab = nullptr;
++static uint32_t gGlOpens = 0, gGlRegs = 0, gGlPorts = 0, gGlFails = 0, gGlLines = 0;
++
++class X1EGlSurfaceClient : public IOUserClient {
++    OSDeclareDefaultStructors(X1EGlSurfaceClient)
++public:
++    bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override;
++    IOReturn clientClose() override;
++    void stop(IOService *provider) override;
++    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) override;
++private:
++    void leave();
++    task_t fTask = nullptr;
++    X1EGlTab::Client fC = {};
++};
++OSDefineMetaClassAndStructors(X1EGlSurfaceClient, IOUserClient)
++
++static void glDrop(X1EGlTab::Drop *d) { for (uint32_t i = 0; i < d->n; i++) d->o[i]->release(); }
++static IOReturn glStatus(x1e_gl::Status s)
++{
++    switch (s) {
++    case x1e_gl::kOk:       return kIOReturnSuccess;
++    case x1e_gl::kNotFound: return kIOReturnNotFound;
++    case x1e_gl::kFull:     return kIOReturnNoResources;
++    case x1e_gl::kClosed:   return kIOReturnNotOpen;
++    default:                return kIOReturnNotReady;
++    }
++}
++static void glSay(const char *what, uint32_t sid, IOReturn r) // a few lines are enough to follow the first windows
++{
++    if (r) __atomic_add_fetch(&gGlFails, 1u, __ATOMIC_RELAXED);
++    if (__atomic_fetch_add(&gGlLines, 1u, __ATOMIC_RELAXED) >= 60u) return;
++    IOLog("[medion-gl] %s surface %#x -> %#x (opens %u registered %u ports %u failed %u)\n", what, sid, r, gGlOpens, gGlRegs, gGlPorts, gGlFails);
++}
++
++bool X1EGlSurfaceClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
++{
++    if (!task || !IOUserClient::initWithTask(task, security, type, properties)) return false;
++    fTask = task;
++    fC = {};
++    fC.task = task;
++    return true;
++}
++void X1EGlSurfaceClient::leave()
++{
++    auto *d = static_cast<X1EGlTab::Drop *>(IOMallocZero(sizeof(X1EGlTab::Drop)));
++    if (!d) return;
++    IOLockLock(gGlLock);
++    gGlTab->close(fC, *d);
++    IOLockUnlock(gGlLock);
++    glDrop(d);
++    IOFree(d, sizeof(*d));
++}
++IOReturn X1EGlSurfaceClient::clientClose() { leave(); terminate(); return kIOReturnSuccess; }
++void X1EGlSurfaceClient::stop(IOService *provider) { leave(); IOUserClient::stop(provider); }
++
++IOReturn X1EGlSurfaceClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *)
++{
++    if (!a) return kIOReturnBadArgument;
++    if (!fTask || current_task() != fTask) return kIOReturnNotPrivileged;
++    const uint64_t *in = a->scalarInput;
++    uint64_t *out = a->scalarOutput;
++    const uint32_t nIn = in ? a->scalarInputCount : 0u, nOut = out ? a->scalarOutputCount : 0u;
++    IOReturn r = kIOReturnSuccess;
++    switch (selector) {
++    case 2: // state: idle
++        if (nOut) { out[0] = 1; a->scalarOutputCount = 1; }
++        return r;
++    case 8: case 10: // scale, flush
++        return r;
++    case 7: { // window side: surface id and mode
++        if (nIn < 2u || !(uint32_t)in[0]) return kIOReturnBadArgument;
++        IOLockLock(gGlLock);
++        r = glStatus(gGlTab->setId(fC, (uint32_t)in[0], (uint32_t)in[1]));
++        IOLockUnlock(gGlLock);
++        glSay("window", (uint32_t)in[0], r);
++        return r;
++    }
++    case 6: case 9: case 17: { // shape: 16-bit x, y, width, height after 4 bytes
++        int16_t b[4] = {};
++        if (a->structureInput && a->structureInputSize >= 12u) memcpy(b, static_cast<const uint8_t *>(a->structureInput) + 4, sizeof(b));
++        IOLockLock(gGlLock);
++        r = glStatus(gGlTab->shape(fC, b[2], b[3]));
++        IOLockUnlock(gGlLock);
++        return r;
++    }
++    case 16: { // control: 0x14 = right for picture buffer 0 or 1
++        if (nIn < 2u) return kIOReturnBadArgument;
++        if ((uint32_t)in[0] != 0x14u) { if (nOut) { out[0] = 0; a->scalarOutputCount = 1; } return r; }
++        if (!nOut || in[1] >= 2u) return kIOReturnBadArgument;
++        OSObject *o = nullptr;
++        IOLockLock(gGlLock);
++        r = glStatus(gGlTab->buffer(fC, (uint32_t)in[1], &o));
++        if (o) o->retain();
++        IOLockUnlock(gGlLock);
++        mach_port_name_t port = 0;
++        if (o) {
++            r = IOUserClient::copyPortNameForObjectInTask(fTask, o, &port);
++            o->release();
++            if (!r && !port) r = kIOReturnError;
++        }
++        if (r) { glSay("port", fC.sid, r); return r; }
++        out[0] = port; a->scalarOutputCount = 1;
++        __atomic_add_fetch(&gGlPorts, 1u, __ATOMIC_RELAXED);
++        return r;
++    }
++    case 20: { // drawing side: size of the window surface
++        if (!nIn || nOut < 4u) return kIOReturnBadArgument;
++        out[0] = out[1] = out[2] = out[3] = 0;
++        IOLockLock(gGlLock);
++        if (fC.closed) r = kIOReturnNotOpen;
++        else if (const auto *x = (uint32_t)in[0] ? gGlTab->find(fTask, (uint32_t)in[0], false) : nullptr) {
++            out[0] = 1; out[1] = x->width; out[2] = x->height; out[3] = x->mode ? x->mode : x->flags;
++        }
++        IOLockUnlock(gGlLock);
++        a->scalarOutputCount = 4;
++        return r;
++    }
++    case 21: { // drawing side: its two buffers
++        if (nIn < 4u || !nOut || !(uint32_t)in[0] || !(uint32_t)in[1] || !(uint32_t)in[2]) return kIOReturnBadArgument;
++        OSObject *o[2] = {};
++        for (uint32_t i = 0; i < 2u && !r; i++) {
++            r = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)in[1 + i], &o[i]);
++            if (!r && (!o[i] || !o[i]->metaCast("IOSurfaceSendRight"))) r = kIOReturnBadArgument;
++        }
++        auto *d = static_cast<X1EGlTab::Drop *>(IOMallocZero(sizeof(X1EGlTab::Drop)));
++        if (!d) r = kIOReturnNoMemory;
++        uint64_t gen = 0;
++        if (!r) {
++            IOLockLock(gGlLock);
++            r = glStatus(gGlTab->reg(fC, (uint32_t)in[0], o[0], o[1], in[3], &gen, *d));
++            IOLockUnlock(gGlLock);
++        }
++        if (r) { for (OSObject *x : o) if (x) x->release(); }
++        else { out[0] = gen; a->scalarOutputCount = 1; __atomic_add_fetch(&gGlRegs, 1u, __ATOMIC_RELAXED); }
++        if (d) { glDrop(d); IOFree(d, sizeof(*d)); }
++        glSay("buffers", (uint32_t)in[0], r);
++        return r;
++    }
++    case 22: {
++        if (nIn < 2u || !(uint32_t)in[0] || !in[1]) return kIOReturnBadArgument;
++        X1EGlTab::Drop *d = static_cast<X1EGlTab::Drop *>(IOMallocZero(sizeof(X1EGlTab::Drop)));
++        if (!d) return kIOReturnNoMemory;
++        IOLockLock(gGlLock);
++        gGlTab->unreg(fC, (uint32_t)in[0], in[1], *d);
++        IOLockUnlock(gGlLock);
++        glDrop(d);
++        IOFree(d, sizeof(*d));
++        return r;
++    }
++    default:
++        return kIOReturnUnsupported;
++    }
++}
++
++static void glPrepare() // from the accelerator's start, before anybody can connect. x1e-gl=0 switches it off
++{
++    uint32_t on = 1u;
++    (void)PE_parse_boot_argn("x1e-gl", &on, sizeof(on));
++    if (!on || gGlTab) return;
++    gGlLock = IOLockAlloc();
++    if (gGlLock) gGlTab = static_cast<X1EGlTab *>(IOMallocZero(sizeof(X1EGlTab)));
++    IOLog("[medion-gl] OpenGL windows: %s\n", gGlTab ? "ready" : "no memory");
++}
++static IOReturn glOpen(IOService *provider, task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **handler)
++{
++    if (!handler) return kIOReturnBadArgument;
++    *handler = nullptr;
++    auto *c = new X1EGlSurfaceClient;
++    if (!c) return kIOReturnNoMemory;
++    if (!c->initWithTask(task, security, type, properties)) { c->release(); return kIOReturnError; }
++    if (!c->attach(provider)) { c->release(); return kIOReturnError; }
++    if (!c->start(provider)) { c->detach(provider); c->release(); return kIOReturnError; }
++    __atomic_add_fetch(&gGlOpens, 1u, __ATOMIC_RELAXED);
++    *handler = c;
++    return kIOReturnSuccess;
++}
+diff --git a/tools/stage1-kc/native-display/X1EGlTable.h b/tools/stage1-kc/native-display/X1EGlTable.h
+new file mode 100644
+index 0000000..b82fff5
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EGlTable.h
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: MIT
++// OpenGL windows: which window surface of which process has which two picture buffers. Adapted from UniXNU/Adreno740
++// (NativeAdrenoPublish.cpp, "OpenGL-over-Metal surface broker"), Copyright (c) 2026 NativeAdreno contributors, MIT License.
++// No locking and no release() in here: the caller holds the lock and drops the returned objects after it.
++#pragma once
++#include <stdint.h>
++
++namespace x1e_gl {
++enum { kMax = 64, kMaxPerTask = 16 };
++enum Status { kOk = 0, kNotFound, kFull, kClosed, kNoSurface };
++template <typename Obj> struct Table {
++    struct Entry {
++        bool used, registered;
++        const void *task, *broker;
++        uint32_t sid, width, height, flags, refs;
++        uint64_t mode, gen;
++        Obj *buf[2];
++    } e[kMax];
++    uint64_t nextGen;
++    struct Client { const void *task; uint32_t sid; bool broker, closed; };
++    struct Drop { Obj *o[kMax * 2]; uint32_t n; void add(Obj *p) { if (p) o[n++] = p; } };
++
++    Entry *find(const void *task, uint32_t sid, bool create) {
++        Entry *slot = nullptr;
++        uint32_t mine = 0;
++        for (Entry &x : e) {
++            if (!x.used) { if (!slot) slot = &x; continue; }
++            if (x.task != task) continue;
++            if (x.sid == sid) return &x;
++            mine++;
++        }
++        if (!create || !slot || mine >= kMaxPerTask) return nullptr;
++        *slot = Entry{};
++        slot->used = true; slot->task = task; slot->sid = sid;
++        return slot;
++    }
++    void unref(const void *task, uint32_t sid) {
++        Entry *x = sid ? find(task, sid, false) : nullptr;
++        if (!x) return;
++        if (x->refs) x->refs--;
++        if (!x->refs && !x->registered) *x = Entry{};
++    }
++    void unregister(Entry &x, Drop &d) {
++        d.add(x.buf[0]); d.add(x.buf[1]);
++        x.buf[0] = x.buf[1] = nullptr;
++        x.registered = false; x.gen = x.mode = 0; x.broker = nullptr;
++        if (!x.refs) x = Entry{};
++    }
++    // The window side names its surface. The new entry is found first, so a full table never loses the old one
++    Status setId(Client &c, uint32_t sid, uint32_t flags) {
++        if (c.closed) return kClosed;
++        if (c.sid == sid) { Entry *x = find(c.task, sid, false); if (x) x->flags = flags; return x ? kOk : kNotFound; }
++        Entry *x = find(c.task, sid, true);
++        if (!x) return kFull;
++        x->refs++; x->flags = flags;
++        const uint32_t was = c.sid;
++        c.sid = sid;
++        unref(c.task, was);
++        return kOk;
++    }
++    Status shape(Client &c, int w, int h) {
++        if (c.closed) return kClosed;
++        if (!c.sid) return kNoSurface;
++        Entry *x = w > 0 && h > 0 ? find(c.task, c.sid, false) : nullptr;
++        if (x) { x->width = (uint32_t)w; x->height = (uint32_t)h; }
++        return kOk;
++    }
++    Status buffer(Client &c, uint32_t i, Obj **o) { // valid only under the lock, retain it there
++        if (c.closed) return kClosed;
++        Entry *x = c.sid && i < 2u ? find(c.task, c.sid, false) : nullptr;
++        if (!x || !x->registered || !x->buf[i]) return kNotFound;
++        *o = x->buf[i];
++        return kOk;
++    }
++    // The drawing side registers its two buffers. On kOk they belong to the table
++    Status reg(Client &c, uint32_t sid, Obj *a, Obj *b, uint64_t mode, uint64_t *gen, Drop &d) {
++        if (c.closed) return kClosed;
++        Entry *x = find(c.task, sid, true);
++        if (!x) return kFull;
++        d.add(x->buf[0]); d.add(x->buf[1]);
++        x->buf[0] = a; x->buf[1] = b;
++        x->registered = true; x->broker = &c; x->mode = mode; c.broker = true;
++        if (!++nextGen) nextGen = 1;
++        *gen = x->gen = nextGen;
++        return kOk;
++    }
++    void unreg(Client &c, uint32_t sid, uint64_t gen, Drop &d) {
++        Entry *x = find(c.task, sid, false);
++        if (x && x->registered && x->gen == gen) unregister(*x, d);
++    }
++    void close(Client &c, Drop &d) {
++        if (c.closed) return;
++        c.closed = true;
++        const uint32_t sid = c.sid;
++        c.sid = 0;
++        unref(c.task, sid);
++        if (c.broker) for (Entry &x : e) if (x.used && x.task == c.task && x.broker == &c) unregister(x, d);
++    }
++};
++} // namespace x1e_gl

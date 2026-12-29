@@ -1,0 +1,40 @@
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -823,6 +823,25 @@
+             err);
+     }
+ 
++    // Module version < 2 (AIR for older deployment targets) has no string table: names of functions and globals are in the
++    // module-level VALUE_SYMTAB, after the function bodies. VST_ENTRY: [value id, name...], VST_FNENTRY: [value id, offset, name...]
++    bool parse_module_symtab(unsigned abbrev_w, size_t end_pos, std::string &err) {
++        return walk_block(
++            BLK_VALUE_SYMTAB, abbrev_w, end_pos,
++            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
++            [&](const Record &rec, std::string &) {
++                const size_t skip = rec.code == 1u ? 1u : rec.code == 3u ? 2u : 0u;
++                if (!skip || rec.vals.size() <= skip || rec.vals[0] >= mod_.values.size()) return true;
++                const auto &ref = mod_.values[static_cast<size_t>(rec.vals[0])];
++                std::string *name = nullptr;
++                if (ref.kind == ValueKind::Function && ref.index < mod_.functions.size()) name = &mod_.functions[ref.index].name;
++                else if (ref.kind == ValueKind::GlobalVar && ref.index < mod_.globals.size()) name = &mod_.globals[ref.index].name;
++                if (name && name->empty()) *name = vals_to_string({rec.vals.begin() + static_cast<std::ptrdiff_t>(skip), rec.vals.end()});
++                return true;
++            },
++            err);
++    }
++
+     bool parse_metadata_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+         std::string pending_md_name;
+         return walk_block(
+@@ -1590,8 +1609,10 @@
+                         return parse_metadata_block(saw, sub_end, e);
+                     case BLK_FUNCTION:
+                         return parse_function_block(saw, sub_end, e);
++                    case BLK_VALUE_SYMTAB:
++                        return mod_version_ >= 2 || parse_module_symtab(saw, sub_end, e);
+                     default:
+-                        // PARAMATTR, PARAMATTR_GROUP, VALUE_SYMTAB, METADATA_ATTACHMENT, USELIST
++                        // PARAMATTR, PARAMATTR_GROUP, METADATA_ATTACHMENT, USELIST
+                         return true;
+                 }
+             },

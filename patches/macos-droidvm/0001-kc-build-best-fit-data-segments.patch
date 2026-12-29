@@ -1,0 +1,32 @@
+--- a/scripts/kc-build.py
++++ b/scripts/kc-build.py
+@@ -285,8 +285,29 @@
+                    '__DATA_CONST': (new_off(kernel.segment('__LASTDATA_CONST')['va']) + kernel.segment('__LASTDATA_CONST')['size'], seg_end_of(kc, '__DATA_CONST', old_off)),
+                    '__DATA': (new_off(kernel.segment('__PRELINK_DATA')['va']), seg_end_of(kc, '__DATA', old_off))}
+ 
++        held = []
++
+         def allocate(segment, size, align):
+             low, high = regions[segment]
++            if segment == '__DATA':   # Medion: best fit for __DATA, so small kexts leave the large gaps alone
++                def best_gap(want):
++                    best, at = None, low
++                    for start, end in sorted(used) + [(high, high)]:
++                        begin = (at + align - 1) // align * align
++                        if begin + want <= min(start, high) and (best is None or min(start, high) - at < best[0]):
++                            best = (min(start, high) - at, begin)
++                        at = max(at, end)
++                    return best
++                if not held:
++                    gap = best_gap(0xc800)
++                    held.append((gap[1], gap[1] + 0xc800) if gap else (0, 0))
++                    used.append(held[0])
++                if current.get('bundle') == 'com.x1e.driver.CdspNpu' and held[0] in used:
++                    used.remove(held[0])
++                best = best_gap(size)
++                if best is not None:
++                    used.append((best[1], best[1] + size))
++                    return NEW_BASE + best[1]
+             cursor = low
+             for start, end in sorted(used):
+                 if end <= cursor:

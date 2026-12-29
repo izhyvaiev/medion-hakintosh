@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] gpu: import protected surfaces for the window server
+
+They have no CPU address. Only WindowServer may import them; their content stays unreadable for the CPU and for every
+other process. Needs patches/nativemetal/0002.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../stage1-kc/native-gpu/X1EAdrenoService.cpp | 44 ++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index ceabae1..bd79092 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -593,6 +593,39 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
+     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+ }
+ 
++// Protected surfaces have no CPU address, so WindowServer names them: address = 0x00A5 in bits 63..48, IOSurface number in 47..32.
++// Only WindowServer may do this; it already leaves protected content out of screenshots and recordings.
++class IOSurface;
++class IOSurfaceRoot;
++IOSurface *x1eSurfaceLookup(IOSurfaceRoot *, unsigned int, task_t) __asm("__ZN13IOSurfaceRoot13lookupSurfaceEjP4task");
++IOMemoryDescriptor *x1eSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
++static constexpr uint64_t kProtectedMark = 0x00A5ULL;
++
++static IOMemoryDescriptor *x1eCopyProtectedSurfaceMemory(uint64_t address, uint64_t bytes, task_t task)
++{
++    static IOService *root;   // lives as long as the system
++    if (!__atomic_load_n(&root, __ATOMIC_ACQUIRE)) {
++        OSDictionary *match = IOService::serviceMatching("IOSurfaceRoot");
++        IOService *found = match ? IOService::copyMatchingService(match) : nullptr;
++        if (match) match->release();
++        IOService *none = nullptr;
++        if (found && !__atomic_compare_exchange_n(&root, &none, found, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) found->release();
++    }
++    IOService *r = __atomic_load_n(&root, __ATOMIC_ACQUIRE);
++    const unsigned int id = static_cast<unsigned int>((address >> 32) & 0xFFFFULL);
++    if (!r || !id || (address & 0xFFFFFFFFULL)) return nullptr;
++    IOSurface *surface = x1eSurfaceLookup(reinterpret_cast<IOSurfaceRoot *>(r), id, task);   // retained
++    IOMemoryDescriptor *md = surface ? x1eSurfaceMemory(surface) : nullptr;
++    const uint64_t have = md ? md->getLength() : 0ULL;
++    if (md && have >= bytes) md->retain(); else md = nullptr;
++    static uint32_t logged;
++    const uint32_t n = __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED);
++    if (n < 24u || !md) IOLog("[medion-prot] surface %u: %s, %llu of %llu bytes\n", id, md ? "imported" : (surface ? "no memory" : "not found"),
++                             static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(have));
++    if (surface) reinterpret_cast<OSObject *>(surface)->release();
++    return md;
++}
++
+ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type,
+                                           OSDictionary *properties)
+ {
+@@ -1160,10 +1193,17 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
+         // from files, PROT_READ) cannot be wired for write, so pin that for reading only and map it read-only on the GPU: a GPU
+         // write then faults instead of reaching a page shared with a file. Apple's driver accepts both (nocopy_probe, 2026-12-03).
+         bool readOnly = false;
+-        IOMemoryDescriptor *imd = IOMemoryDescriptor::withAddressRange(
++        const bool byNumber = (in->address >> 48) == kProtectedMark;
++        if (byNumber && !fIsWindowServer) return kIOReturnNotPermitted;
++        IOMemoryDescriptor *imd = byNumber ? x1eCopyProtectedSurfaceMemory(in->address, in->bytes, fTask)
++                                           : IOMemoryDescriptor::withAddressRange(
+             static_cast<mach_vm_address_t>(in->address), static_cast<mach_vm_size_t>(in->bytes),
+             kIODirectionInOut, fTask);
+-        if (imd && imd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
++        if (byNumber && imd && imd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
++            imd->release();
++            return kIOReturnVMError;
++        }
++        if (!byNumber && imd && imd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+             imd->release();
+             imd = IOMemoryDescriptor::withAddressRange(
+                 static_cast<mach_vm_address_t>(in->address), static_cast<mach_vm_size_t>(in->bytes),

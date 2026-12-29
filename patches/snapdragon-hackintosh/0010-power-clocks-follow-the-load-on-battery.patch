@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] power: clocks follow the load on battery
+
+The governor held two clusters near 3 GHz and the GPU at 1250 MHz during any video. On battery the clock now follows the
+measured load, up to the full 3.4 GHz / 1250 MHz. Also: a negative battery rate is no longer read as 0, and a remaining
+time is calculated. debug.x1e_saver: 0 off, 1 always, 2 on battery (default).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-display/X1EGopDisplay.cpp          | 47 +++++++++++++++----
+ .../native-display/X1EPlatformShared.h        |  1 +
+ tools/stage1-kc/native-display/X1ESaver.h     | 35 ++++++++++++++
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp   |  8 +++-
+ 4 files changed, 82 insertions(+), 9 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/X1ESaver.h
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 7fbe243..d0e6965 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -42,6 +42,7 @@
+ #include "X1EDpuPcc.h"
+ #include "X1EDpu10Bit.h"
+ #include "X1ECpuFreq.h"
++#include "X1ESaver.h"
+ #include "X1EMemlat.h"
+ #include "X1ETsens.h"
+ #include "X1EYogaEC.h"
+@@ -2362,6 +2363,12 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW |
+             nullptr, 0, x1eInputBoostSysctl, "I",
+             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
+ 
++static volatile int gX1ESaver = 2;                       // 0 off, 1 always, 2 while on battery
++static volatile bool gX1EOnBattery = false;              // set where the battery report is decoded
++static x1e_saver::Cluster gX1ESaverClusters[3] = {};
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_saver, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int *>(&gX1ESaver), 0,
++                  sysctl_handle_int, "I", "CPU clock by real load: 0 off, 1 always, 2 on battery");
++
+ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+ {
+     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
+@@ -2406,7 +2413,10 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+     } else {
+         gX1ECpuAnimStreak = 0u;
+     }
+-    const bool animBoost = (gX1ECpuAnimStreak >= 3u);
++    const int saverMode = __atomic_load_n(&gX1ESaver, __ATOMIC_RELAXED);
++    const bool saver = saverMode == 1 || (saverMode == 2 && __atomic_load_n(&gX1EOnBattery, __ATOMIC_RELAXED));
++    if (shared) __atomic_store_n(&shared->batterySaver, saver ? 1u : 0u, __ATOMIC_RELAXED);   // graphics and USB follow
++    const bool animBoost = !saver && (gX1ECpuAnimStreak >= 3u);
+ 
+     if (gov == 3) {
+         uint32_t maxU[3] = { 0u, 0u, 0u };
+@@ -2466,14 +2476,16 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+             bool anyChange = false;
+             for (uint32_t d = 0; d < 3u; ++d) {
+                 uint32_t curL = gX1EClusterHwLvl[d];
+-                uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
++                uint32_t wantL = saver ? x1e_saver::want(gX1ESaverClusters[d], kX1EOppKhz, curL, maxU[d], inputBoost,
++                                                         d == busiestCluster, x1e_audio::jackBusy() ? 5u : 0u)
++                                       : x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
+                                                      inputBoost, animBoost, top1Cluster, top2Cluster);
+                 if (wantL > thermalMaxLvl)
+                     wantL = thermalMaxLvl;
+ 
+                 if (wantL > curL) {
+                     nextL[d] = wantL;
+-                    gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
++                    gX1EClusterHoldTicks[d] = saver ? 2u : (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
+                     gX1EClusterDownDiv[d] = 0u;
+                 } else if (curL > thermalMaxLvl) {
+                     nextL[d] = thermalMaxLvl;
+@@ -3488,17 +3500,32 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+             if (pct < 0) pct = 0;
+         }
+         int ma = 0;
+-        if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
++        const uint32_t rateMag = x1e_saver::rateMagnitude(st.rate);
++        static uint32_t rateLog = 0;
++        if (rateLog++ % 6u == 0u)
++            IOLog("[medion-batt] rate %d (%u) unit %u %u mV state %#x left %u\n", static_cast<int32_t>(st.rate), rateMag,
++                  gX1EBattSnap.powerUnit, st.battery_voltage, st.battery_state, st.capacity);
++        if (rateMag) {
+             if (gX1EBattSnap.powerUnit == 0u && st.battery_voltage >= 3000u) {
+-                ma = (int)(((uint64_t)st.rate * 1000ULL) / st.battery_voltage);
++                ma = (int)(((uint64_t)rateMag * 1000ULL) / st.battery_voltage);
+             } else {
+-                ma = (int)st.rate;
++                ma = (int)rateMag;
+             }
+             if (disch && ma > 0) ma = -ma;
+         }
++        static uint32_t timeRate = 0;
++        if (!disch || !rateMag) {
++            timeRate = 0;
++            gX1EBattSnap.timeToEmptyValid = false;
++        } else {
++            timeRate = timeRate ? (timeRate * 7u + rateMag) / 8u : rateMag;
++            gX1EBattSnap.timeToEmptySec = static_cast<uint32_t>(static_cast<uint64_t>(st.capacity) * 3600ULL / timeRate);
++            gX1EBattSnap.timeToEmptyValid = timeRate > 0u && gX1EBattSnap.timeToEmptySec < 48u * 3600u;
++        }
+         gX1EBattSnap.percent = pct;
+         gX1EBattSnap.external = ext;
+         gX1EBattSnap.charging = chg;
++        __atomic_store_n(&gX1EOnBattery, !ext, __ATOMIC_RELAXED);
+         gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
+         gX1EBattSnap.amperageMa = ma;
+         gX1EBattSnap.limitHeld = ext && pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
+@@ -3510,8 +3537,10 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+         uint32_t seconds = x1e_batt::kUnknownTime;
+         memcpy(&seconds, payload, sizeof(seconds));
+         if (hdr.opcode == x1e_batt::kOpDischargeTime) {
+-            gX1EBattSnap.timeToEmptySec = seconds;
+-            gX1EBattSnap.timeToEmptyValid = seconds != x1e_batt::kUnknownTime;
++            if (seconds != x1e_batt::kUnknownTime) {
++                gX1EBattSnap.timeToEmptySec = seconds;
++                gX1EBattSnap.timeToEmptyValid = true;
++            }
+         } else {
+             gX1EBattSnap.timeToFullSec = seconds;
+             gX1EBattSnap.timeToFullValid = seconds != x1e_batt::kUnknownTime;
+@@ -5065,6 +5094,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
+     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
+     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
++    sysctl_register_oid(&sysctl__debug_x1e_saver);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
+@@ -5603,6 +5633,7 @@ void XnuDisplay::stop(IOService *provider)
+             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
+             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
+             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
++            sysctl_unregister_oid(&sysctl__debug_x1e_saver);
+             sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
+             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
+             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+diff --git a/tools/stage1-kc/native-display/X1EPlatformShared.h b/tools/stage1-kc/native-display/X1EPlatformShared.h
+index 0b7f5db..9cd6f96 100644
+--- a/tools/stage1-kc/native-display/X1EPlatformShared.h
++++ b/tools/stage1-kc/native-display/X1EPlatformShared.h
+@@ -50,6 +50,7 @@ struct X1EPlatformShared {
+     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
+     volatile uint32_t cdspActiveCount;
+     IOLock *rpmhLock;
++    volatile uint32_t batterySaver;     // 1 while the battery saver is active: lower graphics clock, slower idle USB polling
+ };
+ 
+ static inline X1EPlatformShared *x1ePlatformShared()
+diff --git a/tools/stage1-kc/native-display/X1ESaver.h b/tools/stage1-kc/native-display/X1ESaver.h
+new file mode 100644
+index 0000000..8d8a64c
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1ESaver.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++// CPU level choice for running on battery: just enough clock for the measured load, instead of the animation/input floors (up to
++// 3 GHz on two clusters whenever the picture changes, so during any video). Pure logic, tested on the host.
++#pragma once
++#include <stdint.h>
++namespace x1e_saver {
++// size of the battery's charge or discharge rate (mW or mA) whatever its sign; 0 = unknown or not believable
++static inline uint32_t rateMagnitude(uint32_t raw)
++{
++    if (raw == 0xffffffffu || raw == 0x80000000u) return 0u;
++    const uint32_t m = raw >> 31 ? 0u - raw : raw;
++    return m <= 200000u ? m : 0u;
++}
++static constexpr uint32_t kLevels = 13u, kTargetPct = 70u;
++struct Cluster { uint32_t avg; };
++// khz: ascending table; cur: level now; load: busiest core of the cluster in the last tick (0..100)
++static inline uint32_t want(Cluster &c, const uint32_t khz[kLevels], uint32_t cur, uint32_t load, bool inputBoost, bool busiest,
++                            uint32_t floorLvl)
++{
++    if (cur >= kLevels) cur = kLevels - 1u;
++    if (load > 100u) load = 100u;
++    c.avg = (c.avg * 3u + load + 2u) / 4u;                        // a single busy tick is not a trend
++    const uint32_t use = inputBoost && load > c.avg ? load : c.avg; // but react at once while the user is typing or moving
++    const uint64_t need = static_cast<uint64_t>(khz[cur]) * use / kTargetPct;
++    uint32_t lvl = 0u;
++    while (lvl + 1u < kLevels && khz[lvl] < need) lvl++;
++    if (use >= 90u) {                                             // saturated: the real need is unknown, climb fast
++        const uint32_t up = cur + 3u < kLevels ? cur + 3u : kLevels - 1u;
++        if (lvl < up) lvl = up;
++    }
++    const uint32_t ui = inputBoost && busiest ? 5u : 0u;
++    if (lvl < ui) lvl = ui;
++    return lvl < floorLvl ? (floorLvl < kLevels ? floorLvl : kLevels - 1u) : lvl;
++}
++}
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+index 759c855..9816d40 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -1341,6 +1341,12 @@ static void gpuDcvsThread(void *, wait_result_t)
+         int32_t rtSwapOpp = __atomic_load_n(&gX1EGpuDcvsSwapOpp, __ATOMIC_RELAXED);
+         int32_t rtAnimOpp = __atomic_load_n(&gX1EGpuAnimOpp, __ATOMIC_RELAXED);
+         int32_t cBoost = __atomic_load_n(&gX1EGpuComputeBoost, __ATOMIC_RELAXED);
++        X1EPlatformShared *saverShared = x1ePlatformShared();
++        const bool saver = saverShared && __atomic_load_n(&saverShared->batterySaver, __ATOMIC_RELAXED) != 0u;
++        if (saver) {
++            rtSwapOpp = rtAnimOpp = 0;
++            if (rtTarget < 60) rtTarget = 60;
++        }
+         const uint32_t dynMaxOpp = computeMaxAllowedOpp();
+         gGmu.maxOpp = dynMaxOpp;
+         int32_t tmCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED);
+@@ -1518,7 +1524,7 @@ static void gpuDcvsThread(void *, wait_result_t)
+         }
+         if (inputActive && rtLock == 0) {
+             // Active mouse/trackpad/keyboard interaction: instantly lift to effMaxOpp (1250 MHz) for 90Hz fluidity.
+-            const uint32_t inputFloor = effMaxOpp;
++            const uint32_t inputFloor = saver ? x1e_dcvs::clampOpp(6u, minOpp, effMaxOpp) : effMaxOpp;   // 800 MHz on battery
+             if (want < inputFloor) {
+                 want = inputFloor;
+                 dcvsState.downCount = 0u;

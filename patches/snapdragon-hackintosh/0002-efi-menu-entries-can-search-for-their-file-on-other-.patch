@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] efi: menu entries can search for their file on other volumes
+
+`search = true` starts for example the Windows boot manager from its own EFI partition while UniXNU lives on another
+one. Leaving through "exit" ends on the firmware's own screen on this laptop.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ patches/efi/unixnu-search-volume.patch | 38 ++++++++++++++++++++++++++
+ tools/build-unixnu-efi.sh              |  3 ++
+ 2 files changed, 41 insertions(+)
+ create mode 100644 patches/efi/unixnu-search-volume.patch
+
+diff --git a/patches/efi/unixnu-search-volume.patch b/patches/efi/unixnu-search-volume.patch
+new file mode 100644
+index 0000000..f9c6169
+--- /dev/null
++++ b/patches/efi/unixnu-search-volume.patch
+@@ -0,0 +1,38 @@
++--- a/UniXNUPkg/Library/UniXNULib/Config.c	2026-12-27 17:47:56.770220532 +0000
+++++ b/UniXNUPkg/Library/UniXNULib/Config.c	2026-12-28 08:27:52.470549200 +0000
++@@ -1163,6 +1163,35 @@
++   }
++ 
++   Entry->Path   = MakePath (UNIXNU_CONFIG_DIR, Path);
+++
+++  //
+++  // search = true: use the first other volume holding 'path', e.g. the
+++  // Windows boot manager on its own EFI system partition.
+++  //
+++  if ((Entry->Type == UniXNUEntryEfi) && (Entry->Path != NULL) && TomlGetBoolean (Table, "search", FALSE)) {
+++    EFI_HANDLE  *Volumes;
+++    UINTN       VolumeCount;
+++    UINTN       VolumeIndex;
+++    BOOLEAN     VolumeFound;
+++
+++    VolumeFound = FALSE;
+++    if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &VolumeCount, &Volumes))) {
+++      for (VolumeIndex = 0; VolumeIndex < VolumeCount; VolumeIndex++) {
+++        if ((Volumes[VolumeIndex] != Config->Volume) && UniXNUFileExists (Volumes[VolumeIndex], Entry->Path)) {
+++          Entry->Volume = Volumes[VolumeIndex];
+++          VolumeFound   = TRUE;
+++          break;
+++        }
+++      }
+++
+++      FreePool (Volumes);
+++    }
+++
+++    if (!VolumeFound) {
+++      ConfigError (Config, "%a: '%a' not found on any other volume", Origin, Path);
+++    }
+++  }
+++
++   Entry->Args   = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));
++   Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
++   {
+diff --git a/tools/build-unixnu-efi.sh b/tools/build-unixnu-efi.sh
+index 8a0c591..2a25dfe 100755
+--- a/tools/build-unixnu-efi.sh
++++ b/tools/build-unixnu-efi.sh
+@@ -48,6 +48,9 @@ fi
+ rm -rf "$SRC_STAGE/package" "$SRC_STAGE/DarwinBoot"
+ cp -a "$ROOT_DIR/refs/UniXNU_UniXNU/package" "$SRC_STAGE/package"
+ cp -a "$ROOT_DIR/refs/UniXNU_DarwinBoot" "$SRC_STAGE/DarwinBoot"
++for p in "$ROOT_DIR"/patches/efi/unixnu-*.patch; do
++  [ -f "$p" ] && patch -p1 -d "$SRC_STAGE/package" -i "$p"
++done
+ for p in "$ROOT_DIR"/patches/efi/darwinboot-*.patch; do
+   [ -f "$p" ] && patch -p1 -d "$SRC_STAGE/DarwinBoot" -i "$p"
+ done

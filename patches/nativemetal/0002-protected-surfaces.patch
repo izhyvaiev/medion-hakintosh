@@ -1,0 +1,302 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1301,6 +1301,12 @@
+             mode == NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
+ }
+ 
++// A protected IOSurface is imported by number (top 16 bits 0x00A5), not by address: never let that reach CPU code.
++static inline int32_t nm_v2_scrub_view(int32_t rc, NmV2ResourceInfo *info) {
++    if (info && ((uint64_t)(uintptr_t)info->cpu_ptr >> 48) == 0x00A5ULL) info->cpu_ptr = nullptr;
++    return rc;
++}
++
+ static inline BOOL nm_v2_iosurface_is_non_volatile(IOSurfaceRef surf) {
+     if (!surf) return NO;
+     uint32_t state = kIOSurfacePurgeableEmpty;
+@@ -4547,11 +4553,11 @@
+     }
+ 
+     NmV2ResourceInfo viewInfo{};
+-    const int32_t vrc = nm_v2_resource_create_view(
++    const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view(
+         _dev, chosen->_res.token_id, chosen->_res.token_generation,
+         chosen->_res.token_kind, chosen->_res.token_flags,
+         NM_RES_SHADER_BINARY, sliceOff, allocBytes,
+-        NM_FMT_NONE, (uint32_t)allocBytes, 1u, (uint32_t)allocBytes, &viewInfo);
++        NM_FMT_NONE, (uint32_t)allocBytes, 1u, (uint32_t)allocBytes, &viewInfo), &viewInfo);
+     if (vrc != NM_V2_OK || viewInfo.token_id == 0 || !viewInfo.cpu_ptr) {
+         if (vrc == NM_V2_OK && viewInfo.token_id != 0) {
+             nm_v2_resource_destroy(_dev, viewInfo.token_id, viewInfo.token_generation,
+@@ -11793,11 +11799,11 @@
+     }
+ 
+     NmV2ResourceInfo viewInfo{};
+-    const int32_t vrc = nm_v2_resource_create_view(dev, parentRes.token_id, parentRes.token_generation,
++    const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view(dev, parentRes.token_id, parentRes.token_generation,
+                                                    parentRes.token_kind, parentRes.token_flags,
+                                                    NM_RES_TEXTURE_2D, (uint64_t)offset, viewBytes,
+                                                    fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+-                                                   (uint32_t)bpr, &viewInfo);
++                                                   (uint32_t)bpr, &viewInfo), &viewInfo);
+     if (vrc != NM_V2_OK) {
+         char errBuf[256];
+         const char *detail = nm_v2_fetch_dev_err(dev, errBuf, sizeof(errBuf));
+@@ -13298,10 +13304,10 @@
+     }
+ 
+     NmV2ResourceInfo viewInfo{};
+-    const int32_t vrc = nm_v2_resource_create_view_with_layout(
++    const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view_with_layout(
+             dev, parentRes.token_id, parentRes.token_generation, parentRes.token_kind, parentRes.token_flags,
+             NM_RES_TEXTURE_VIEW, _layout, viewOffset, viewBytes,
+-            viewFmt, (uint32_t)viewW, (uint32_t)viewH, hwStride, &viewInfo);
++            viewFmt, (uint32_t)viewW, (uint32_t)viewH, hwStride, &viewInfo), &viewInfo);
+     if (vrc != NM_V2_OK) {
+         char errBuf[384];
+         const char *detail = nm_v2_fetch_dev_err(dev, errBuf, sizeof(errBuf));
+@@ -22519,10 +22525,10 @@
+             NmV2Device *rdev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
+             NmV2ResourceInfo viewInfo{};
+             const uint16_t vfmt = tex->_nmPixelFormat ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
+-            if (!rdev || nm_v2_resource_create_view_with_layout(
++            if (!rdev || nm_v2_scrub_view(nm_v2_resource_create_view_with_layout(
+                     rdev, tex->_res.token_id, tex->_res.token_generation, tex->_res.token_kind, tex->_res.token_flags,
+                     NM_RES_TEXTURE_VIEW, tex->_layout, planeOff, planeBytes,
+-                    vfmt, (uint32_t)lw, (uint32_t)lh, lvlPitch, &viewInfo) != NM_V2_OK) {
++                    vfmt, (uint32_t)lw, (uint32_t)lh, lvlPitch, &viewInfo), &viewInfo) != NM_V2_OK) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D color attachment depthPlane sub-view failed");
+                 }
+@@ -31428,11 +31434,11 @@
+                                                            outFresh:&isFresh];
+         if (slab && slab->_res.token_id != 0) {
+             NmV2ResourceInfo viewInfo{};
+-            const int32_t vrc = nm_v2_resource_create_view(
++            const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view(
+                 st->_dev, slab->_res.token_id, slab->_res.token_generation,
+                 slab->_res.token_kind, slab->_res.token_flags,
+                 NM_RES_BUFFER, sliceOff, allocBytes,
+-                NM_FMT_NONE, (uint32_t)allocBytes, 1u, (uint32_t)allocBytes, &viewInfo);
++                NM_FMT_NONE, (uint32_t)allocBytes, 1u, (uint32_t)allocBytes, &viewInfo), &viewInfo);
+             if (vrc == NM_V2_OK && viewInfo.token_id != 0 && viewInfo.cpu_ptr) {
+                 if (pointer) {
+                     memcpy(viewInfo.cpu_ptr, pointer, length);
+@@ -31621,11 +31627,11 @@
+     }
+     const uint64_t viewOff = (uint64_t)addr - root->_pageBase;
+     NmV2ResourceInfo viewInfo{};
+-    const int32_t vrc = nm_v2_resource_create_view(
++    const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view(
+         st->_dev, root->_res.token_id, root->_res.token_generation,
+         root->_res.token_kind, root->_res.token_flags,
+         NM_RES_BUFFER, viewOff, (uint64_t)length,
+-        NM_FMT_NONE, (uint32_t)length, 1, (uint32_t)length, &viewInfo);
++        NM_FMT_NONE, (uint32_t)length, 1, (uint32_t)length, &viewInfo), &viewInfo);
+     if (vrc != NM_V2_OK || viewInfo.token_id == 0) {
+         char errBuf[256];
+         const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
+@@ -31786,11 +31792,11 @@
+         [st->_directCommitLock unlock];
+     }
+     NmV2ResourceInfo activeInfo{};
+-    if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
++    if (nm_v2_scrub_view(nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                    root->_res.token_kind, root->_res.token_flags,
+                                    NM_RES_EXTERNAL_IOSURFACE, headSlack, (uint64_t)allocSize,
+                                    NM_FMT_NONE, (uint32_t)allocSize, 1, (uint32_t)allocSize,
+-                                   &activeInfo) != NM_V2_OK) {
++                                   &activeInfo), &activeInfo) != NM_V2_OK) {
+         [st _releaseIoSurfaceRoot:root];
+         return nil;
+     }
+@@ -32361,9 +32367,29 @@
+     } mutableCopy];
+ }
+ 
++// (see nm_v2_scrub_view) Protected IOSurfaces (DRM video and the frames it is composited into) have no CPU address. WindowServer imports them by number
++// (the kernel accepts that from WindowServer only). Everyone else, and any failure, gets an empty private texture, never the
++// content and never nil: WindowServer aborts the whole session on a nil display texture.
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                  iosurface:(IOSurfaceRef)iosurface
+                                      plane:(NSUInteger)plane {
++    id<MTLTexture> made = [self _nmv2TextureWithDescriptor:desc iosurface:iosurface plane:plane];
++    if (made || !desc || !iosurface || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) return made;
++    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
++    const BOOL hidden = IOSurfaceGetBaseAddress(iosurface) == nullptr && IOSurfaceGetAllocSize(iosurface) > 0;
++    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++    if (!hidden) return nil;
++    MTLTextureDescriptor *d = [desc copy];
++    d.storageMode = MTLStorageModePrivate;
++    if ((uint64_t)d.pixelFormat >= 500u && (uint64_t)d.pixelFormat <= 505u) d.pixelFormat = MTLPixelFormatBGRA8Unorm;
++    nm_v2_oslog_err("protected IOSurface %u: empty texture instead (%lux%lu fmt=%lu)", IOSurfaceGetID(iosurface),
++                    (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat);
++    return [self newTextureWithDescriptor:d];
++}
++
++- (id<MTLTexture>)_nmv2TextureWithDescriptor:(MTLTextureDescriptor *)desc
++                                   iosurface:(IOSurfaceRef)iosurface
++                                       plane:(NSUInteger)plane {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "invalid_args", desc, 0, 0);
+@@ -32414,6 +32440,12 @@
+     size_t plane1Bpr = bindBiPlanarYCbCr ? IOSurfaceGetBytesPerRowOfPlane(iosurface, 1) : 0;
+     size_t plane1Height = bindBiPlanarYCbCr ? IOSurfaceGetHeightOfPlane(iosurface, 1) : 0;
+     const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
++    BOOL byNumber = NO;
++    if (!surfBase && planeCount <= 1 && bpr != 0 && planeHeight != 0 && allocSize != 0 && (uint64_t)allocSize <= UINT32_MAX &&
++        nm_v2_is_window_server_proc() && IOSurfaceGetID(iosurface) != 0u && IOSurfaceGetID(iosurface) <= 0xFFFFu) {
++        byNumber = YES;   // never dereferenced: names the surface to the kernel (X1EAdrenoService BoImport)
++        surfBase = planeBase = (void *)(uintptr_t)((0x00A5ULL << 48) | ((uint64_t)IOSurfaceGetID(iosurface) << 32));
++    }
+     // 'b3a8' (RGB10A8_2P_XR10) reports bpr==0 per plane on macOS 27; compute linear 64B-aligned plane layout.
+     if (bpr == 0 && surfBase && surfFourCC == 0x62336138u /* 'b3a8' */ && planeCount == 2 && plane < 2) {
+         const size_t sw = IOSurfaceGetWidth(iosurface);
+@@ -32548,6 +32580,7 @@
+     }
+ 
+     const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    if (byNumber && p0NeedsShadow) return nil;   // a shadow copy would need the CPU
+     const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+ 
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
+@@ -32732,12 +32765,12 @@
+                 }
+                 if (sidecarRoot) {
+                     NmV2ResourceInfo viewInfo{};
+-                    const int32_t vrc = nm_v2_resource_create_view_with_layout(
++                    const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view_with_layout(
+                         st->_dev, sidecarRoot->_res.token_id, sidecarRoot->_res.token_generation,
+                         sidecarRoot->_res.token_kind, sidecarRoot->_res.token_flags,
+                         NM_RES_TEXTURE_VIEW, NM_LAYOUT_UBWC_4,
+                         0ULL, sidecarRoot->_res.size_bytes,
+-                        fmt, 2944u, 1840u, sidecarRoot->_pixelStride, &viewInfo);
++                        fmt, 2944u, 1840u, sidecarRoot->_pixelStride, &viewInfo), &viewInfo);
+                     if (vrc == NM_V2_OK && viewInfo.token_id != 0) {
+                         NMV2Texture *tex = [[NMV2Texture alloc] init];
+                         tex->_device = (id<MTLDevice>)self;
+@@ -32803,11 +32836,11 @@
+             }
+         }
+         NmV2ResourceInfo activeInfo{};
+-        const int32_t viewRc = nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
++        const int32_t viewRc = nm_v2_scrub_view(nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                                           root->_res.token_kind, root->_res.token_flags,
+                                                           NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
+                                                           fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+-                                                          (uint32_t)bpr, &activeInfo);
++                                                          (uint32_t)bpr, &activeInfo), &activeInfo);
+         if (viewRc != NM_V2_OK) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc, st->_dev);
+             [st _releaseIoSurfaceRoot:root];
+@@ -32816,11 +32849,11 @@
+ 
+         NmV2ResourceInfo plane1Info{};
+         if (bindBiPlanarYCbCr) {
+-            if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
++            if (nm_v2_scrub_view(nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                            root->_res.token_kind, root->_res.token_flags,
+                                            NM_RES_EXTERNAL_IOSURFACE, p1OffPage, p1Bytes,
+                                            plane1Fmt, uvW, effUvH, (uint32_t)plane1Bpr,
+-                                           &plane1Info) != NM_V2_OK ||
++                                           &plane1Info), &plane1Info) != NM_V2_OK ||
+                 plane1Info.token_id == 0 || plane1Info.gpu_va == 0ULL) {
+                 nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_plane1_err", desc, fmt, -1);
+                 nm_v2_resource_destroy(st->_dev, activeInfo.token_id, activeInfo.token_generation,
+@@ -32831,6 +32864,10 @@
+         }
+ 
+         st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
++        if (byNumber) {
++            activeInfo.cpu_ptr = nullptr;
++            root->_res.cpu_ptr = nullptr;
++        }
+         NMV2Texture *tex = [[NMV2Texture alloc] init];
+         tex->_device = (id<MTLDevice>)self;
+         tex->_backendBox = st->_backendBox;
+@@ -32928,12 +32965,12 @@
+         }
+         // Pass exact `shadowViewBytes` (shadowBpr * planeHeight, NOT page-rounded alloc size!) so
+         // GMEM 16x4 row/height padding checks remain strictly honest!
+-        const int32_t vrc = nm_v2_resource_create_view(
++        const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view(
+             st->_dev, p0ShadowRoot->_res.token_id, p0ShadowRoot->_res.token_generation,
+             p0ShadowRoot->_res.token_kind, p0ShadowRoot->_res.token_flags,
+             NM_RES_TEXTURE_2D, 0ULL, p0ShadowRoot->_shadowViewBytes,
+             fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+-            p0ShadowRoot->_shadowBpr, &activeInfo);
++            p0ShadowRoot->_shadowBpr, &activeInfo), &activeInfo);
+         if (vrc != NM_V2_OK || activeInfo.token_id == 0 || activeInfo.gpu_va == 0ULL) {
+             cleanupPartial();
+             st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+@@ -32945,12 +32982,12 @@
+         activeBufOffset = 0;
+         activeGpuRo = NO;
+     } else {
+-        const int32_t vrc = nm_v2_resource_create_view(
++        const int32_t vrc = nm_v2_scrub_view(nm_v2_resource_create_view(
+             st->_dev, directRoot->_res.token_id, directRoot->_res.token_generation,
+             directRoot->_res.token_kind, directRoot->_res.token_flags,
+             NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, planeBytes,
+             fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+-            (uint32_t)bpr, &activeInfo);
++            (uint32_t)bpr, &activeInfo), &activeInfo);
+         if (vrc != NM_V2_OK || activeInfo.token_id == 0 || activeInfo.gpu_va == 0ULL) {
+             cleanupPartial();
+             st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+@@ -32978,11 +33015,11 @@
+                 nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_p1_root_err", desc, fmt, sr1Rc, st->_dev);
+                 return nil;
+             }
+-            const int32_t v1rc = nm_v2_resource_create_view(
++            const int32_t v1rc = nm_v2_scrub_view(nm_v2_resource_create_view(
+                 st->_dev, p1ShadowRoot->_res.token_id, p1ShadowRoot->_res.token_generation,
+                 p1ShadowRoot->_res.token_kind, p1ShadowRoot->_res.token_flags,
+                 NM_RES_TEXTURE_2D, 0ULL, p1ShadowRoot->_shadowViewBytes,
+-                plane1Fmt, uvW, effUvH, p1ShadowRoot->_shadowBpr, &plane1Info);
++                plane1Fmt, uvW, effUvH, p1ShadowRoot->_shadowBpr, &plane1Info), &plane1Info);
+             if (v1rc != NM_V2_OK || plane1Info.token_id == 0 || plane1Info.gpu_va == 0ULL) {
+                 cleanupPartial();
+                 st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+@@ -32991,11 +33028,11 @@
+             }
+             activePlane1GpuBpr = (NSUInteger)p1ShadowRoot->_shadowBpr;
+         } else {
+-            const int32_t v1rc = nm_v2_resource_create_view(
++            const int32_t v1rc = nm_v2_scrub_view(nm_v2_resource_create_view(
+                 st->_dev, directRoot->_res.token_id, directRoot->_res.token_generation,
+                 directRoot->_res.token_kind, directRoot->_res.token_flags,
+                 NM_RES_EXTERNAL_IOSURFACE, p1OffPage, p1Bytes,
+-                plane1Fmt, uvW, effUvH, (uint32_t)plane1Bpr, &plane1Info);
++                plane1Fmt, uvW, effUvH, (uint32_t)plane1Bpr, &plane1Info), &plane1Info);
+             if (v1rc != NM_V2_OK || plane1Info.token_id == 0 || plane1Info.gpu_va == 0ULL) {
+                 cleanupPartial();
+                 st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+@@ -33130,11 +33167,11 @@
+             return nil;
+         }
+         NmV2ResourceInfo activeInfo{};
+-        if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
++        if (nm_v2_scrub_view(nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                        root->_res.token_kind, root->_res.token_flags,
+                                        NM_RES_EXTERNAL_IOSURFACE, sliceOffsetFromPage, sliceAccessible,
+                                        fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+-                                       (uint32_t)bpr, &activeInfo) != NM_V2_OK) {
++                                       (uint32_t)bpr, &activeInfo), &activeInfo) != NM_V2_OK) {
+             [st _releaseIoSurfaceRoot:root];
+             return nil;
+         }
+@@ -33172,11 +33209,11 @@
+                                                             outRc:&srRc];
+     if (!sr) return nil;
+     NmV2ResourceInfo activeInfo{};
+-    if (nm_v2_resource_create_view(st->_dev, sr->_res.token_id, sr->_res.token_generation,
++    if (nm_v2_scrub_view(nm_v2_resource_create_view(st->_dev, sr->_res.token_id, sr->_res.token_generation,
+                                    sr->_res.token_kind, sr->_res.token_flags,
+                                    NM_RES_TEXTURE_2D, 0ULL, sr->_shadowViewBytes,
+                                    fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+-                                   sr->_shadowBpr, &activeInfo) != NM_V2_OK ||
++                                   sr->_shadowBpr, &activeInfo), &activeInfo) != NM_V2_OK ||
+         activeInfo.token_id == 0 || activeInfo.gpu_va == 0ULL) {
+         [st _releaseShadowRoot:sr];
+         st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);

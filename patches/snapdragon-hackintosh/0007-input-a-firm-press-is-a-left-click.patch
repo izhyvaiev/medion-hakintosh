@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] input: a firm press is a left click
+
+The pad often reports two contacts on a firm press. Right click is now the bottom right area or a two-finger tap,
+whatever the number of contacts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-input/SnapI2CHID/pointer.cpp       | 14 +++++++++++++-
+ tools/stage1-kc/native-input/X1EClickpad.h    | 19 +++++++++++++++++++
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/tools/stage1-kc/native-input/SnapI2CHID/pointer.cpp b/tools/stage1-kc/native-input/SnapI2CHID/pointer.cpp
+index f8e498f..7229170 100644
+--- a/tools/stage1-kc/native-input/SnapI2CHID/pointer.cpp
++++ b/tools/stage1-kc/native-input/SnapI2CHID/pointer.cpp
+@@ -195,7 +195,19 @@ void SnapI2CHIDPointer::ptpFrame(void *ctx, const struct hid_ptp_contact *c, uin
+     uint32_t mtButtons = buttons;
+     if (self->fHandover && self->fEngine.l.buttons >= 1u) {
+         const bool separate = __atomic_load_n(&gX1EClickpadMode, __ATOMIC_ACQUIRE) != 0;
+-        mtButtons = self->fClickpad.frame(buttons, confident, separate, [&](uint32_t mask) {
++        /* A pad that reports several buttons by area still has one physical click: any of them is the
++         * press. Left, except in the bottom right area. */
++        const struct hid_ptp_layout &pad = self->fEngine.l;
++        const bool corner = x1eCornerClick(c, n, pad.x_min, pad.x_max, pad.y_min, pad.y_max);
++        const uint32_t physical = buttons != 0 ? 1u : 0u;
++        static uint32_t lastRaw, saidPresses;
++        if (buttons && buttons != lastRaw && saidPresses < 40u) {
++            saidPresses++;
++            IOLog(LOG_PREFIX "touchpad press %u: raw buttons 0x%x, %u fingers, %s click\n", saidPresses, buttons, confident,
++                  corner ? "right" : "left");
++        }
++        lastRaw = buttons;
++        mtButtons = self->fClickpad.frame(physical, corner ? 2u : 1u, separate, [&](uint32_t mask) {
+             self->dispatchRelativePointerEvent(self->fNow, 0, 0, mask);
+         });
+     }
+diff --git a/tools/stage1-kc/native-input/X1EClickpad.h b/tools/stage1-kc/native-input/X1EClickpad.h
+index 4b8eb51..2a73d63 100644
+--- a/tools/stage1-kc/native-input/X1EClickpad.h
++++ b/tools/stage1-kc/native-input/X1EClickpad.h
+@@ -1,6 +1,25 @@
+ #pragma once
+ #include <stdint.h>
+ 
++/* A firm press often shows two contacts (flattened fingertip, resting thumb), so the number of fingers says nothing.
++ * Right click: a finger in the right half of the lowest quarter, and none in the left half of it (y grows downwards). */
++template <typename Contact>
++bool x1eCornerClick(const Contact *c, uint32_t n, int32_t xMin, int32_t xMax, int32_t yMin, int32_t yMax)
++{
++    if (xMax <= xMin || yMax <= yMin)
++        return false;
++    const int64_t midX = ((int64_t)xMin + xMax) / 2, lowY = (int64_t)yMax - ((int64_t)yMax - yMin) / 4;
++    bool right = false;
++    for (uint32_t i = 0; i < n; i++) {
++        if (!c[i].tip || !c[i].confident || c[i].y < lowY)
++            continue;
++        if (c[i].x < midX)
++            return false;
++        right = true;
++    }
++    return right;
++}
++
+ struct X1EClickpad {
+     uint32_t pressed = 0;
+     uint32_t forwarded = 0;

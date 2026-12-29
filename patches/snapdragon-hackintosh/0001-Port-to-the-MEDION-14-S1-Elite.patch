@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] Port to the MEDION 14 S1 Elite
+
+Panel 2880x1800 at 60 Hz, sRGB, 301x188 mm. The driver first checks that the firmware drives the panel as
+2 x 1440x1800 and otherwise keeps the firmware's 1360x779 picture. Firmware folder Medion/sprchrgd-14-s1.
+Boot menu with safe entries. On top of the Acer SFA14-11 patches.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ config/unixnu.toml                            | 17 +++-
+ tools/cdsp-npu/ane_system/x1e_aned.mm         |  2 +-
+ tools/cdsp-npu/libcdsprpc.c                   |  8 +-
+ tools/cdsp-npu/runtime.sh                     |  2 +-
+ tools/stage1-kc/build-kc-x1e.sh               |  2 +-
+ tools/stage1-kc/native-cdsp/X1ECdspPas.h      |  2 +-
+ .../stage1-kc/native-cdsp/X1ECdspService.cpp  |  4 +-
+ tools/stage1-kc/native-display/X1EAdspPas.h   |  2 +-
+ .../stage1-kc/native-display/X1EFastRpcCore.c |  2 +-
+ .../stage1-kc/native-display/X1EFastRpcStd.h  |  2 +-
+ .../native-display/X1EGopDisplay.cpp          | 95 ++++++++++++-------
+ tools/stage1-kc/native-video/X1EVpu33Engine.h |  2 +-
+ 12 files changed, 90 insertions(+), 50 deletions(-)
+
+diff --git a/config/unixnu.toml b/config/unixnu.toml
+index 075b3e9..4799895 100644
+--- a/config/unixnu.toml
++++ b/config/unixnu.toml
+@@ -1,14 +1,16 @@
+-# UniXNU boot menu for Acer Swift 14 AI (SFA14-11). Copied to <ESP>/EFI/UniXNU/unixnu.toml by tools/deploy-esp.sh.
++# UniXNU boot menu for Medion 14 S1 Elite (SPRCHRGD 14 S1). Copied to <ESP>/EFI/UniXNU/unixnu.toml by tools/deploy-esp.sh.
+ version = 1
+ 
+ [boot]
+ timeout = 8
+ fallback_timeout = 8
+ connect_all = true
+-default = "macos"
++# First boots go to the entry with the fewest optional drivers. Change to "macos" once the desktop is reached.
++# The built-in keyboard may not work in this menu (it does not in GRUB): use a USB keyboard or rely on the timeout.
++default = "macos-safe"
+ 
+ [ui]
+-title = "Snapdragon Hackintosh - Acer SFA14-11"
++title = "Snapdragon Hackintosh - Medion 14 S1"
+ theme = "oc-like"
+ console = "auto"
+ 
+@@ -41,6 +43,15 @@ path = "Payloads/kc-x1e.macho"
+ args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-fb-bgra=1 x1e-hid-irq=2 x1e-batt=1 x1e-backlight=1 x1e-cpufreq=3"
+ enabled = true
+ 
++# Same as macos-safe, but keeps the firmware's 1360x779 picture. For a black or garbled screen in the entries above.
++[[entry]]
++id = "macos-gop"
++title = "macOS 27 (safest: CPU graphics, firmware resolution)"
++type = "xnu"
++path = "Payloads/kc-x1e.macho"
++args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-fb-bgra=1 x1e-hid-irq=2 x1e-batt=1 x1e-backlight=1 x1e-medion-native=0 x1e-cpufreq=3"
++enabled = true
++
+ [[entry]]
+ id = "exit"
+ title = "Exit to firmware boot manager"
+diff --git a/tools/cdsp-npu/ane_system/x1e_aned.mm b/tools/cdsp-npu/ane_system/x1e_aned.mm
+index 894a9d9..825d84f 100644
+--- a/tools/cdsp-npu/ane_system/x1e_aned.mm
++++ b/tools/cdsp-npu/ane_system/x1e_aned.mm
+@@ -63,7 +63,7 @@ static constexpr const char *kCacheDirPath = "/var/db/x1e-ane";
+ static constexpr const char *kGateStatusPath = "/var/db/x1e-ane/gate_status.tsv";
+ static constexpr const char *kGateHistoryPath = "/var/db/x1e-ane/gate_history.tsv";
+ static constexpr const char *kSkelPrimaryPath = "/usr/local/lib/dsp/libx1e_npu_skel.so";
+-static constexpr const char *kSkelSecondaryPath = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/dsp/libx1e_npu_skel.so";
++static constexpr const char *kSkelSecondaryPath = "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/dsp/libx1e_npu_skel.so";
+ static constexpr uint32_t kRequiredProbePasses = 3u;
+ 
+ namespace {
+diff --git a/tools/cdsp-npu/libcdsprpc.c b/tools/cdsp-npu/libcdsprpc.c
+index fd16309..19f82b4 100644
+--- a/tools/cdsp-npu/libcdsprpc.c
++++ b/tools/cdsp-npu/libcdsprpc.c
+@@ -95,16 +95,16 @@ static mod_handle_slot_t  g_mod_slots[MAX_HANDLE_SLOTS];
+ 
+ static const char *const kShellPaths[] = {
+     "/usr/local/lib/dsp/fastrpc_shell_unsigned_3",
+-    "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/dsp/fastrpc_shell_unsigned_3",
++    "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/dsp/fastrpc_shell_unsigned_3",
+     "/usr/local/lib/dsp/fastrpc_shell_3",
+-    "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/dsp/fastrpc_shell_3",
++    "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/dsp/fastrpc_shell_3",
+ };
+ 
+ static const char *const kDspDirs[] = {
+     "/usr/local/lib/dsp",
+-    "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/dsp",
++    "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/dsp",
+     "/private/var/firmware/qcom/x1e80100/generic",
+-    "/private/var/firmware/qcom/x1e80100/LENOVO/83ED",
++    "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1",
+ };
+ 
+ static int call_io(io_connect_t conn, uint32_t sel, const void *in, size_t in_sz, void *out, size_t *out_sz)
+diff --git a/tools/cdsp-npu/runtime.sh b/tools/cdsp-npu/runtime.sh
+index d932a2f..7a90d3d 100755
+--- a/tools/cdsp-npu/runtime.sh
++++ b/tools/cdsp-npu/runtime.sh
+@@ -6,7 +6,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
+ cd "$(dirname "$0")/../.."
+ out=build/cdsp-npu
+ backup=/private/var/db/x1e-npu-runtime.previous
+-fw=/private/var/firmware/qcom/x1e80100/LENOVO/83ED
++fw=/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1
+ files=(/usr/local/lib/libcdsprpc.dylib /usr/local/bin/x1e-npud /usr/local/bin/x1e-ane-stat
+        /usr/local/libexec/x1e-aned /usr/local/lib/dsp/libx1e_npu_skel.so "$fw/dsp/libx1e_npu_skel.so")
+ fail() { echo "$*" >&2; exit 1; }
+diff --git a/tools/stage1-kc/build-kc-x1e.sh b/tools/stage1-kc/build-kc-x1e.sh
+index 3cba451..581c3c4 100755
+--- a/tools/stage1-kc/build-kc-x1e.sh
++++ b/tools/stage1-kc/build-kc-x1e.sh
+@@ -748,7 +748,7 @@ gpu_fw_obj = gpu_probe_out / "gen70500_fw_blobs.o"
+ fw_specs = [
+     ("x1e_gmu_fw", Path("/lib/firmware/qcom/gen70500_gmu.bin")),
+     ("x1e_sqe_fw", Path("/lib/firmware/qcom/gen70500_sqe.fw")),
+-    ("x1e_zap_fw", Path("/lib/firmware/qcom/x1e80100/ACER/SFA14-11/qcdxkmsuc8380.mbn")),
++    ("x1e_zap_fw", Path("/lib/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/qcdxkmsuc8380.mbn")),
+ ]
+ if not gpu_fw_c.exists():
+     parts = ["#include <stdint.h>\n"]
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspPas.h b/tools/stage1-kc/native-cdsp/X1ECdspPas.h
+index ed556f6..56f61e2 100644
+--- a/tools/stage1-kc/native-cdsp/X1ECdspPas.h
++++ b/tools/stage1-kc/native-cdsp/X1ECdspPas.h
+@@ -92,7 +92,7 @@ static constexpr uint32_t kBitReady     = 1u << 1;
+ static constexpr uint32_t kBitHandover  = 1u << 2;
+ 
+ static constexpr const char *kFwGenericDir = "/private/var/firmware/qcom/x1e80100/generic";
+-static constexpr const char *kFw83edDir    = "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11";
++static constexpr const char *kFw83edDir    = "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1";
+ 
+ enum Stage : int32_t {
+     StIdle     = 0,
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
+index 5c7f2c2..a51ce25 100644
+--- a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
++++ b/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
+@@ -53,9 +53,9 @@ static constexpr int32_t  kRootPdClientId    = 1;
+ 
+ static constexpr const char *kDspSearchDirs[] = {
+     "/usr/local/lib/dsp",
+-    "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/dsp",
++    "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/dsp",
+     "/private/var/firmware/qcom/x1e80100/generic",
+-    "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11",
++    "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1",
+ };
+ 
+ struct PendingInvoke {
+diff --git a/tools/stage1-kc/native-display/X1EAdspPas.h b/tools/stage1-kc/native-display/X1EAdspPas.h
+index 1b9cbd6..d858968 100644
+--- a/tools/stage1-kc/native-display/X1EAdspPas.h
++++ b/tools/stage1-kc/native-display/X1EAdspPas.h
+@@ -93,7 +93,7 @@ static constexpr uint32_t kBitReady     = 1u << 1;
+ static constexpr uint32_t kBitHandover  = 1u << 2;
+ static constexpr uint32_t kBitStopAck   = 1u << 3;
+ 
+-static constexpr const char *kDefaultFwDir = "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11";
++static constexpr const char *kDefaultFwDir = "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1";
+ 
+ enum Stage : int32_t {
+     StIdle      = 0,
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcCore.c b/tools/stage1-kc/native-display/X1EFastRpcCore.c
+index 048af57..c86ae78 100644
+--- a/tools/stage1-kc/native-display/X1EFastRpcCore.c
++++ b/tools/stage1-kc/native-display/X1EFastRpcCore.c
+@@ -437,7 +437,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
+         const char *name = (const char *)ib[1].ptr;
+         const char *val_str = NULL;
+         if (strcmp(name, "ADSP_LIBRARY_PATH") == 0 || strcmp(name, "DSP_LIBRARY_PATH") == 0) {
+-            val_str = "/usr/local/lib/dsp;/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/dsp";
++            val_str = "/usr/local/lib/dsp;/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/dsp";
+         }
+         if (!val_str) {
+             if (ops->log_call) ops->log_call(ops->ctx, handle, 16u, sc, name, X1E_FRPC_AEE_ENOENT);
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcStd.h b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+index 65da4b1..a67ee41 100644
+--- a/tools/stage1-kc/native-display/X1EFastRpcStd.h
++++ b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+@@ -52,7 +52,7 @@ static constexpr uint32_t kMaxRamFiles    = 1024u;
+ static constexpr uint32_t kMaxRamFileSize = 32768u;
+ static constexpr uint32_t kMaxDirEntries  = 512u;
+ 
+-static constexpr const char *kSensorFwRoot = "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/sensors";
++static constexpr const char *kSensorFwRoot = "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/sensors";
+ 
+ struct RamFile {
+     bool     used;
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index a1dfe34..9292be9 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -437,7 +437,7 @@ private:
+     uint32_t fTimingCount;
+     uint32_t fTimingHz[kMaxTimings];
+     // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
+-    static constexpr uint32_t kWidthMM = 302, kHeightMM = 189;
++    static constexpr uint32_t kWidthMM = 301, kHeightMM = 188;
+     static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
+ 
+     bool clean_queue_gated();
+@@ -654,7 +654,7 @@ private:
+     uint32_t fRenderScale = 1;
+     uint32_t fRenderWidth = 0, fRenderHeight = 0;
+     uint32_t fPanelWidth = 0, fPanelHeight = 0, fNotchMode = 0;
+-    bool fSfa14Native2560 = false;
++    bool fMedionNative2880 = false;
+     IOLock *fScanoutLock = nullptr;
+     uint32_t *fSwCursor = nullptr;   // cropped premultiplied BGRA cursor (up to 128x128)
+     uint32_t fSwCursorW = 0, fSwCursorH = 0;
+@@ -1350,7 +1350,7 @@ static void x1eEdpInitLocked(volatile uint8_t *base)
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// Acer SFA14-11 PMIC LPG PWM backlight backend (SPMI PMIC Arbiter v7)
++// PM8550 PMIC LPG PWM backlight backend (SPMI PMIC Arbiter v7)
+ // Verified live from Fedora DT + /sys/kernel/debug/pwm:
+ //   /proc/device-tree/backlight -> pwms = <&pm8550_pwm 3 500000>, levels 30..255
+ //   spmi@c42d000/pmic@1/pwm (qcom,pm8550-pwm / qcom,pm8350c-pwm): ch3 = 0xEB00
+@@ -1372,7 +1372,7 @@ static bool     gX1EPmicPwmProbed = false;
+ static int      gX1EPwmApid = -1;
+ static uint32_t gX1EPwmOwner = 0u;
+ static uint16_t gX1EPwmMaxRaw = 511u;
+-static bool     gX1ESfa14Detected = false;
++static bool     gX1EMedionBoard = true; // this tree is built for the Medion only
+ static char     gX1EPmicInitBuf[192] = {0};
+ static char     gX1EPmicGpio8Buf[192] = {0};
+ static int32_t  gX1EPmicLastLogRb = -1000;
+@@ -1430,7 +1430,7 @@ static bool x1ePmicPwmInitLocked()
+     if (gX1EPmicPwmProbed) return gX1EUsePmicPwm;
+     gX1EPmicPwmProbed = true;
+ 
+-    uint32_t blPmic = gX1ESfa14Detected ? 1u : 0u;
++    uint32_t blPmic = gX1EMedionBoard ? 1u : 0u;
+     PE_parse_boot_argn("x1e-bl-pmic", &blPmic, sizeof(blPmic));
+     if (!blPmic) return false;
+ 
+@@ -1553,7 +1553,7 @@ static bool x1ePmicPwmInitLocked()
+                  gpio8Apid, gpio8Owner, grc,
+                  gPre[0], gPre[1], gPre[2], gPre[3], gPre[4], gPre[5], gPre[6],
+                  gPost[0], gPost[1], gPost[2], gPost[3], gPost[4], gPost[5], gPost[6]);
+-        IOLog("XnuDisplay: SFA14 PMIC gpio8 mux %s\n", gX1EPmicGpio8Buf);
++        IOLog("XnuDisplay: PMIC gpio8 mux %s\n", gX1EPmicGpio8Buf);
+     } else {
+         snprintf(gX1EPmicGpio8Buf, sizeof(gX1EPmicGpio8Buf), "ppid=0x18f not found");
+     }
+@@ -1593,7 +1593,7 @@ static bool x1ePmicPwmInitLocked()
+ static int x1ePmicPwmSetRawLocked(uint16_t raw, bool saveForWake, uint16_t *outRb, uint32_t *outSt)
+ {
+     if (raw > gX1EPwmMaxRaw) raw = gX1EPwmMaxRaw;
+-    // Enforce SFA14-11 minimum floor (~30/255 = ~11.8%) when non-zero so panel never goes completely black
++    // Enforce a minimum floor (~30/255 = ~11.8%) when non-zero so panel never goes completely black
+     const uint16_t minFloor = (uint16_t)((uint32_t)gX1EPwmMaxRaw * 30u / 255u);
+     uint16_t hwRaw = raw;
+     if (hwRaw > 0u && hwRaw < minFloor) hwRaw = minFloor;
+@@ -1711,7 +1711,7 @@ int x1eEdpSetRaw(uint16_t raw, bool saveForWake)
+             display->setProperty("X1EPmicGpio8", gX1EPmicGpio8Buf);
+         if (prc != 0 || ((int32_t)readback - gX1EPmicLastLogRb) >= 25 || (gX1EPmicLastLogRb - (int32_t)readback) >= 25) {
+             gX1EPmicLastLogRb = (int32_t)readback;
+-            IOLog("XnuDisplay: SFA14 PMIC PWM %s\n", buf);
++            IOLog("XnuDisplay: PMIC PWM %s\n", buf);
+         }
+         return prc;
+     }
+@@ -5227,6 +5227,31 @@ static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
+ 
+ #include "X1EExternalDisplay.h"
+ 
++// Read only: does the firmware drive the panel through LM_0 + LM_1 as 2 x 1440x1800?
++static bool medionMixersAreNative()
++{
++    uint32_t vsync = 1u;   // initDpuVsync() does the switch, so without it there is no native mode
++    PE_parse_boot_argn("x1e-dpu-vsync", &vsync, sizeof(vsync));
++    if (!vsync)
++        return false;
++    IODeviceMemory *mem = IODeviceMemory::withRange(0x0AE01000ULL, 0x8F000ULL);
++    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (mem) mem->release();
++    if (!map)
++        return false;
++    auto *mdp = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++    const uint32_t ver = mdp[0];
++    uint32_t lm0 = 0u, lm1 = 0u;
++    if (ver != 0u && ver != 0xFFFFFFFFu) {
++        lm0 = mdp[(0x44000u + 0x04u) / 4u];
++        lm1 = mdp[(0x45000u + 0x04u) / 4u];
++    }
++    map->release();
++    static constexpr uint32_t kHalf = (1800u << 16) | 1440u;
++    IOLog("XnuDisplay: Medion mixers ver=%#x lm0=%#x lm1=%#x (native needs %#x)\n", ver, lm0, lm1, kHalf);
++    return lm0 == kHalf && lm1 == kHalf;
++}
++
+ bool XnuDisplay::start(IOService *provider)
+ {
+     if (fPanel) return startExternalHead(provider);
+@@ -5300,20 +5325,24 @@ bool XnuDisplay::start(IOService *provider)
+         IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
+         return false;
+     }
+-    // Acer SFA14-11 native 2560x1600 1:1 unscaled scanout:
+-    // UEFI GOP hands off 1360x779 inside the 33.75 MiB carveout at 0xe4800000.
+-    // A native 2560x1600x4 framebuffer is 15.625 MiB (stride 10240) and fits twice.
+-    uint32_t sfa14Native = 1u;
+-    PE_parse_boot_argn("x1e-sfa14-native", &sfa14Native, sizeof(sfa14Native));
+-    if (sfa14Native && (fVideo.v_baseAddr & ~3UL) == 0xe4800000UL &&
+-        fVideo.v_width == 1360u && fVideo.v_height == 779u) {
+-        fVideo.v_width = 2560u;
+-        fVideo.v_height = 1600u;
+-        fVideo.v_rowBytes = 2560u * 4u;
+-        fSfa14Native2560 = true;
+-        gX1ESfa14Detected = true;
+-        IOLog("XnuDisplay: SFA14 native 2560x1600 framebuffer enabled (base %#lx row %lu)\n",
++    // Medion 14 S1 native 2880x1800 1:1 unscaled scanout:
++    // UEFI GOP hands off 1360x779 inside the 33.75 MiB carveout at 0xe4800000 (0xe4800000-0xe69bffff).
++    // A native 2880x1800x4 framebuffer is 19.78 MiB (stride 11520): it fits once.
++    // The layer mixers are checked before the framebuffer description changes: if the firmware does not drive the panel
++    // as 2 x 1440x1800, the GOP mode stays and the desktop is only soft, not garbled. x1e-medion-native=0 forces that.
++    uint32_t medionNative = 1u;
++    PE_parse_boot_argn("x1e-medion-native", &medionNative, sizeof(medionNative));
++    if (medionNative && (fVideo.v_baseAddr & ~3UL) == 0xe4800000UL &&
++        fVideo.v_width == 1360u && fVideo.v_height == 779u && medionMixersAreNative()) {
++        fVideo.v_width = 2880u;
++        fVideo.v_height = 1800u;
++        fVideo.v_rowBytes = 2880u * 4u;
++        fMedionNative2880 = true;
++        IOLog("XnuDisplay: Medion native 2880x1800 framebuffer enabled (base %#lx row %lu)\n",
+               fVideo.v_baseAddr, fVideo.v_rowBytes);
++    } else {
++        IOLog("XnuDisplay: Medion native scanout not used (arg %u, GOP %lux%lu base %#lx)\n",
++              medionNative, fVideo.v_width, fVideo.v_height, fVideo.v_baseAddr);
+     }
+     IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideo.v_baseAddr & ~3UL, fVideo.v_rowBytes * fVideo.v_height,
+                                                                          kIODirectionInOut);
+@@ -5353,7 +5382,7 @@ bool XnuDisplay::start(IOService *provider)
+         fPanelWidth = cfgPanelW;
+         fPanelHeight = cfgPanelH;
+     } else if (fRenderWidth == 1360u && fRenderHeight == 779u) {
+-        // Acer SFA14-11 BOE 0x0a92 is 2560x1600 (16:10), while UEFI GOP hands off 1360x779.
++        // The Medion panel (CSOT MNE007ZA3-2) is 2880x1800 (16:10), while UEFI GOP hands off 1360x779.
+         // Report 1280x800 (exact 16:10) so macOS geometry matches the physical panel.
+         fPanelWidth = 1280u;
+         fPanelHeight = 800u;
+@@ -8127,29 +8156,29 @@ void XnuDisplay::initDpuVsync()
+                   c, cb, intfAct, fetchAct, top, rd(cb + 0x18u), rd(cb + 0x110u));
+         }
+     }
+-    // Acer SFA14-11 native 2560x1600 1:1 unscaled scanout:
+-    // Reprogram VIG_0/VIG_1 from GOP 1360x779 QSEED3 letterbox to native 2560x1600 (stride 0x2800),
++    // Medion 14 S1 native 2880x1800 1:1 unscaled scanout:
++    // Reprogram VIG_0/VIG_1 from GOP 1360x779 QSEED3 letterbox to native 2880x1800 (stride 0x2D00),
+     // bypass QSEED3 (scaler[1] = 1 << 14), and flush CTL_0 so macOS renders pixel-exact 1:1.
+-    if (!fPanel && fSfa14Native2560) {
++    if (!fPanel && fMedionNative2880) {
+         const uint32_t lm0Out = rd(0x44000u + 0x04u);
+         const uint32_t lm1Out = rd(0x45000u + 0x04u);
+         const uint32_t v0Sz = rd(0x4000u + 0x00u);
+         const uint32_t v0Out = rd(0x4000u + 0x0Cu);
+         const uint32_t v0Oxy = rd(0x4000u + 0x10u);
+         const uint32_t v1Oxy = rd(0x6000u + 0x10u);
+-        IOLog("XnuDisplay: SFA14 native2560 before: lm0=%#x lm1=%#x v0_sz=%#x v0_out=%#x v0_oxy=%#x v1_oxy=%#x\n",
++        IOLog("XnuDisplay: Medion native2880 before: lm0=%#x lm1=%#x v0_sz=%#x v0_out=%#x v0_oxy=%#x v1_oxy=%#x\n",
+               lm0Out, lm1Out, v0Sz, v0Out, v0Oxy, v1Oxy);
+-        if (lm0Out == ((1600u << 16) | 1280u) && lm1Out == ((1600u << 16) | 1280u)) {
+-            const uint32_t halfSize = (1600u << 16) | 1280u;
+-            const uint32_t fullImg = (1600u << 16) | 2560u;
++        if (lm0Out == ((1800u << 16) | 1440u) && lm1Out == ((1800u << 16) | 1440u)) {
++            const uint32_t halfSize = (1800u << 16) | 1440u;
++            const uint32_t fullImg = (1800u << 16) | 2880u;
+             for (uint32_t part = 0; part < 2u; ++part) {
+                 const uint32_t pipe = part ? 0x6000u : 0x4000u;
+                 fDpuMdp[(pipe + 0x00u) / 4u] = halfSize;        // SSPP_SRC_SIZE
+                 fDpuMdp[(pipe + 0x04u) / 4u] = fullImg;         // SSPP_IMG_SIZE
+-                fDpuMdp[(pipe + 0x08u) / 4u] = part * 1280u;    // SSPP_SRC_XY
++                fDpuMdp[(pipe + 0x08u) / 4u] = part * 1440u;    // SSPP_SRC_XY
+                 fDpuMdp[(pipe + 0x0Cu) / 4u] = halfSize;        // SSPP_OUT_SIZE
+-                fDpuMdp[(pipe + 0x10u) / 4u] = part * 1280u;    // SSPP_OUT_XY
+-                fDpuMdp[(pipe + 0x24u) / 4u] = 2560u * 4u;      // SSPP_SRC_YSTRIDE0 (0x2800)
++                fDpuMdp[(pipe + 0x10u) / 4u] = part * 1440u;    // SSPP_OUT_XY
++                fDpuMdp[(pipe + 0x24u) / 4u] = 2880u * 4u;      // SSPP_SRC_YSTRIDE0 (0x2D00)
+                 for (uint32_t c = 0; c < 3u; ++c) {             // SW pixel extension: exact 1:1 rect
+                     fDpuMdp[(pipe + 0x100u + 0x10u * c) / 4u] = 0u;
+                     fDpuMdp[(pipe + 0x104u + 0x10u * c) / 4u] = 0u;
+@@ -8160,7 +8189,7 @@ void XnuDisplay::initDpuVsync()
+             __asm__ volatile("dsb sy" ::: "memory");
+             fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u | (1u << 6) | (1u << 7) | (1u << 17);
+             __asm__ volatile("dsb sy" ::: "memory");
+-            IOLog("XnuDisplay: SFA14 native2560 applied: v0_sz=%#x v0_img=%#x v0_out=%#x v0_stride=%#x v0_qseed=%#x v1_xy=%#x v1_oxy=%#x\n",
++            IOLog("XnuDisplay: Medion native2880 applied: v0_sz=%#x v0_img=%#x v0_out=%#x v0_stride=%#x v0_qseed=%#x v1_xy=%#x v1_oxy=%#x\n",
+                   rd(0x4000u + 0x00u), rd(0x4000u + 0x04u), rd(0x4000u + 0x0Cu),
+                   rd(0x4000u + 0x24u), rd(0x4000u + 0xA04u), rd(0x6000u + 0x08u), rd(0x6000u + 0x10u));
+         }
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Engine.h b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+index edde200..3a04220 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Engine.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+@@ -41,7 +41,7 @@ void x1e_adsp_fw_close(void *handle);
+ namespace x1e_vpu33 {
+ 
+ static constexpr const char *kDefaultFwPath =
+-    "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/qcvss8380.mbn";
++    "/private/var/firmware/qcom/x1e80100/Medion/sprchrgd-14-s1/qcvss8380.mbn";
+ 
+ static constexpr uint64_t kAppsSmmuPhys = 0x15000000ULL;
+ static constexpr uint64_t kAppsSmmuSize = 0x00100000ULL;

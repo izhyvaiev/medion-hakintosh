@@ -1,0 +1,690 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] usb: webcam behind a controller with one interrupter
+
+AppleUSBXHCI needs three interrupters (0 commands, 1 transfers, 2 isochronous). usb_2 has one, so the driver never
+started. The hardware now writes into a private event ring that software sorts into the three rings Apple allocated.
+Source 2 is signalled in interrupt context, otherwise Apple's code never collects finished video buffers.
+com.apple.UVCService stays in the kernel collection: without it both camera interfaces wait for a missing module
+forever, which also blocks mounting USB drives and the restart. Off with x1e-usb-cam=0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/kc-keep-x1e.txt           |   2 +
+ tools/stage1-kc/native-usb/X1EUsbSoftIr.h | 124 +++++++
+ tools/stage1-kc/native-usb/X1EUsbXhci.cpp | 385 +++++++++++++++++++++-
+ tools/stage1-kc/native-wifi/X1EWifi.cpp   |   2 +-
+ 4 files changed, 504 insertions(+), 9 deletions(-)
+ create mode 100644 tools/stage1-kc/native-usb/X1EUsbSoftIr.h
+
+diff --git a/tools/stage1-kc/kc-keep-x1e.txt b/tools/stage1-kc/kc-keep-x1e.txt
+index 8a4e1f2..799dec1 100644
+--- a/tools/stage1-kc/kc-keep-x1e.txt
++++ b/tools/stage1-kc/kc-keep-x1e.txt
+@@ -56,3 +56,5 @@ com.apple.driver.AppleHIDMouse
+ com.apple.driver.AppleUSBHIDMouse
+ com.apple.driver.AppleHIDKeyboard
+ com.apple.driver.FairPlayIOKit
++# USB webcams (UVC): without it every camera interface waits forever for this module
++com.apple.UVCService
+diff --git a/tools/stage1-kc/native-usb/X1EUsbSoftIr.h b/tools/stage1-kc/native-usb/X1EUsbSoftIr.h
+new file mode 100644
+index 0000000..ac2106d
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/X1EUsbSoftIr.h
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Software interrupters for an xHCI controller with a single hardware interrupter (Medion: usb_2, the webcam).
++// AppleUSBXHCI needs three: 0 = commands/ports, 1 = transfers, 2 = isochronous. The hardware writes every event into a
++// private ring; pump() sorts them into the three rings AppleUSBXHCI allocated. Pure logic, no IOKit: see test-softir.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace softir {
++static constexpr uint32_t kCount = 3u, kTrbs = 1024u; // AppleUSBXHCIInterrupter: one segment of 0x400 TRBs
++struct Trb { uint64_t param; uint32_t status; uint32_t control; };
++static_assert(sizeof(Trb) == 16, "TRB size");
++
++struct Ring {
++    uint32_t iman, imod, erstsz;
++    uint64_t erstba, erdp, base;   // base: DMA address of the segment, from the first ERDP write after a reset
++    volatile Trb *va; uint64_t vaFor;
++    uint32_t prod, cycle, fresh;
++    uint64_t events;
++};
++
++struct State {
++    Ring ir[kCount];
++    volatile Trb *hw; uint64_t hwPhys;
++    uint32_t hwIdx, hwCycle, hwReady, gen;
++
++    void controllerReset() { for (auto &r : ir) r.fresh = 1; hwReady = 0; gen++; }
++    static uint32_t consumer(const Ring &r) { return uint32_t(((r.erdp & ~0xfULL) - r.base) / 16u); }
++    bool usable(uint32_t n) const {
++        const Ring &r = ir[n];
++        return !r.fresh && r.base && r.va && r.vaFor == r.base && consumer(r) < kTrbs;
++    }
++    bool pending(uint32_t n) const { return usable(n) && consumer(ir[n]) != ir[n].prod; }
++    bool full(uint32_t n) const { return ((ir[n].prod + 1u) % kTrbs) == consumer(ir[n]); }
++
++    // reg: offset inside the 0x20-byte interrupter register set
++    uint32_t read32(uint32_t n, uint32_t reg) const {
++        const Ring &r = ir[n];
++        switch (reg) {
++        case 0x00: return (r.iman & 2u) | (pending(n) ? 1u : 0u);
++        case 0x04: return r.imod;
++        case 0x08: return r.erstsz;
++        case 0x10: case 0x18: return uint32_t(read64(n, reg));
++        case 0x14: case 0x1c: return uint32_t(read64(n, reg - 4u) >> 32);
++        }
++        return 0;
++    }
++    uint64_t read64(uint32_t n, uint32_t reg) const {
++        const Ring &r = ir[n];
++        if (reg == 0x10) return r.erstba;
++        if (reg == 0x18) return r.erdp | (pending(n) ? 8u : 0u);
++        return read32(n, reg);
++    }
++    void write32(uint32_t n, uint32_t reg, uint32_t v) {
++        Ring &r = ir[n];
++        if (reg == 0x00) r.iman = v & 2u;
++        else if (reg == 0x04) r.imod = v;
++        else if (reg == 0x08) r.erstsz = v;
++    }
++    // true: channel 0 was (re)armed, the caller must program the hardware interrupter now
++    bool write64(uint32_t n, uint32_t reg, uint64_t v) {
++        Ring &r = ir[n];
++        if (reg == 0x18) { r.erdp = v & ~0xfULL; return false; }
++        if (reg != 0x10) return false;
++        r.erstba = v;
++        if (r.fresh && r.erdp) { r.base = r.erdp; r.prod = 0; r.cycle = 1; r.fresh = 0; }
++        if (n != 0) return false;
++        if (!hwReady) {
++            for (uint32_t i = 0; i < kTrbs; i++) { hw[i].param = 0; hw[i].status = 0; hw[i].control = 0; }
++            hwIdx = 0; hwCycle = 1; hwReady = 1; gen++;
++        }
++        return true;
++    }
++
++    bool peek(Trb *out) const {
++        if (!hwReady) return false;
++        const uint32_t c = __atomic_load_n(&hw[hwIdx].control, __ATOMIC_ACQUIRE);
++        if ((c & 1u) != hwCycle) return false;
++        *out = { hw[hwIdx].param, hw[hwIdx].status, c };
++        return true;
++    }
++    // false: no room or ring not mapped yet; the event stays in the hardware ring
++    bool deliver(uint32_t n, const Trb &e) {
++        if (!usable(n) || full(n)) return false;
++        Ring &r = ir[n];
++        volatile Trb *t = &r.va[r.prod];
++        t->param = e.param; t->status = e.status;
++        __atomic_store_n(&t->control, (e.control & ~1u) | r.cycle, __ATOMIC_RELEASE);
++        if (++r.prod == kTrbs) { r.prod = 0; r.cycle ^= 1u; }
++        r.events++;
++        if (++hwIdx == kTrbs) { hwIdx = 0; hwCycle ^= 1u; }
++        return true;
++    }
++    uint64_t hwErdp() const { return (hwPhys + hwIdx * 16u) | 8u; }
++};
++
++// Which channel AppleUSBXHCI expects an event on. epType: endpoint context type (1 / 5 = isochronous).
++static inline uint32_t route(uint32_t control, uint32_t epType) {
++    if (((control >> 10) & 0x3fu) != 32u) return 0;
++    return (epType == 1u || epType == 5u) ? 2u : 1u;
++}
++
++// Transfer TRBs name an interrupter (status bits 22..31). The hardware has only number 0, so clear the field in every TRB
++// the hardware has not seen yet, right before the doorbell. pump() routes by endpoint type, never by this field.
++// Mem: rd32(phys), rd64(phys), wr32(phys, value).
++struct Retag {
++    uint64_t cur, ctxDeq; uint32_t cycle, set;
++    // ctxDeq: TR dequeue pointer of the output endpoint context; epState: 1 = running (then the pointer is stale)
++    template <class Mem> uint32_t doorbell(Mem &m, uint64_t deq, uint32_t epState, uint32_t *changed) {
++        if (!set || epState != 1u || deq != ctxDeq) { cur = deq & ~0xfULL; cycle = uint32_t(deq & 1u); ctxDeq = deq; set = 1; }
++        uint32_t seen = 0; *changed = 0;
++        for (uint32_t i = 0; i < 8192u && cur; i++) {
++            const uint32_t c = m.rd32(cur + 12u);
++            if ((c & 1u) != cycle) break;
++            const uint32_t type = (c >> 10) & 0x3fu, st = m.rd32(cur + 8u);
++            if (!type || type > 8u) break;               // not a transfer TRB: leave memory alone
++            if (st >> 22) { m.wr32(cur + 8u, st & 0x3fffffu); (*changed)++; }
++            seen++;
++            if (type == 6u) { cur = m.rd64(cur) & ~0xfULL; if (c & 2u) cycle ^= 1u; }
++            else cur += 16u;
++        }
++        return seen;
++    }
++};
++} // namespace softir
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index 99d6c4d..d81857c 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -24,6 +24,7 @@
+ #endif
+ #include "X1EUsbTouch.h"
+ #include "X1EUsbXhciABI.h"
++#include "X1EUsbSoftIr.h"
+ #include "../native-display/X1EPlatformShared.h"
+ #if X1E_USB4_HANDOFF
+ #include "../native-usb4/X1EUsb4Reservation.h"
+@@ -35,7 +36,9 @@
+ #endif
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOFilterInterruptEventSource.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
+ #include <libkern/c++/OSArray.h>
+@@ -574,6 +577,250 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
+     return routed > 0;
+ }
+ 
++extern "C" unsigned int ml_phys_read_word_64(uint64_t paddr);
++extern "C" unsigned long long ml_phys_read_double_64(uint64_t paddr);
++extern "C" void ml_phys_write_word_64(uint64_t paddr, unsigned int data);
++
++// Medion webcam: usb_2 has one hardware interrupter, AppleUSBXHCI needs three. See X1EUsbSoftIr.h. On this controller the
++// doorbells start where interrupter 1 would be, so its register writes must never reach the hardware.
++struct CamXhci {
++    softir::State st;
++    IOSimpleLock *lock;
++    IOBufferMemoryDescriptor *dma;      // hardware event ring (16 KiB) + segment table
++    uint64_t erstPhys;
++    volatile uint32_t *mmio;            // own mapping of the register window
++    void *owner;                        // the X1EUsbXhci instance on this controller
++    uint64_t va;                        // window address AppleUSBXHCI uses
++    uint32_t capVer, hcs1, rts, ctxSize;
++    volatile uint64_t dcbaap;
++    IOMemoryMap *ringMap[softir::kCount];
++    IOMemoryMap *dcbaaMap; uint64_t dcbaaFor;
++    IOMemoryMap *ctxMap[65]; uint64_t ctxFor[65];
++    uint64_t types[64]; uint32_t errors, logged, ready;
++    softir::Retag (*tag)[32]; uint64_t cmdRing; uint32_t lines, psc; uint64_t doorbells, retagged;
++    uint64_t isoTds, isoFilled, isoBytes, isoShort, isoShown, isoSignals; uint32_t isoMax, isoOver, isoErr, isoMs, isoLines, isoBells;
++    uint64_t isoSeen, block; uint32_t isoSeenMs; // block: longest time without interrupts (mach units)
++};
++static CamXhci gCam;
++static constexpr uint32_t kCamTagBytes = 65u * 32u * sizeof(softir::Retag), kCamDmaBytes = 32768u + 65536u;
++static_assert(kCamTagBytes <= 65536u, "retag table size");
++
++static bool camRam(uint64_t p) { return p >= 0x80000000ULL && p < 0x1000000000ULL; }
++static bool camLog() { return gCam.lines < 500u && ++gCam.lines; }
++static uint32_t camMs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return uint32_t(ns / 1000000u); }
++struct CamMem {
++    uint32_t rd32(uint64_t p) { return camRam(p) ? ml_phys_read_word_64(p) : 0u; }
++    uint64_t rd64(uint64_t p) { return camRam(p) ? ml_phys_read_double_64(p) : 0u; }
++    void wr32(uint64_t p, uint32_t v) { if (camRam(p)) ml_phys_write_word_64(p, v); }
++};
++
++// Before the hardware sees a doorbell: AppleUSBXHCI rings it under its own serialization per endpoint.
++static void camDoorbell(uint32_t slot, uint32_t value)
++{
++    auto &c = gCam;
++    const uint32_t ep = value & 0xffu;
++    c.doorbells++;
++    if (!slot || slot > 64u || !ep || ep > 31u) return; // slot 0 = command ring
++    CamMem m;
++    const uint64_t dcbaap = c.dcbaap & ~0x3fULL;
++    const uint64_t ctx = dcbaap ? m.rd64(dcbaap + slot * 8u) & ~0x3fULL : 0;
++    if (!ctx) return;
++    const uint64_t e = ctx + ep * c.ctxSize;
++    const uint32_t state = m.rd32(e) & 7u;
++    const uint64_t deq = m.rd64(e + 8u);
++    IOInterruptState is = IOSimpleLockLockDisableInterrupt(c.lock);
++    softir::Retag &t = c.tag[slot][ep];
++    const uint64_t from = (t.set && state == 1u && deq == t.ctxDeq) ? t.cur : (deq & ~0xfULL);
++    uint32_t changed = 0;
++    const uint32_t seen = t.doorbell(m, deq, state, &changed);
++    c.retagged += changed;
++    IOSimpleLockUnlockEnableInterrupt(c.lock, is);
++    __asm__ volatile("dsb sy" ::: "memory");
++    if ((ep == 1u || c.isoBells++ < 12u) && camLog())
++        IOLog("[medion-cam] %ums doorbell slot=%u ep=%u state=%u trbs=%u retagged=%u first=%#llx/%#x/%#x\n", camMs(), slot, ep,
++              state, seen, changed, (unsigned long long)m.rd64(from), m.rd32(from + 8u), m.rd32(from + 12u));
++    if (ep != 1u) return;
++    uint64_t p = from; // which request goes to the camera: bytes of the SETUP packet, low byte first
++    for (uint32_t i = 0; i < 6u && camRam(p); i++) {
++        const uint64_t param = m.rd64(p);
++        const uint32_t type = (m.rd32(p + 12u) >> 10) & 0x3fu;
++        if (type == 2u) {
++            if (camLog())
++                IOLog("[medion-cam]   request type=%#x code=%u value=%#x index=%#x length=%u\n", uint32_t(param & 0xffu),
++                      uint32_t(param >> 8) & 0xffu, uint32_t(param >> 16) & 0xffffu, uint32_t(param >> 32) & 0xffffu, uint32_t(param >> 48));
++            break;
++        }
++        p = type == 6u ? (param & ~0xfULL) : p + 16u;
++    }
++}
++
++static IOMemoryMap *camMap(uint64_t phys, uint64_t len, IOOptionBits opt)
++{
++    if (phys < 0x80000000ULL || phys + len > 0x1000000000ULL) return nullptr; // RAM only
++    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, len, kIODirectionInOut);
++    if (!md) return nullptr;
++    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | opt);
++    md->release();
++    return map;
++}
++
++static bool camPrepare(const X1EDwc3Desc &desc, uint32_t capVer, uint32_t hcs1, uint32_t hcc1, uint32_t rtsOff)
++{
++    auto &c = gCam;
++    c.lock = IOSimpleLockAlloc();
++    c.dma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++        static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, kCamDmaBytes, 0x0000000FFFFFF000ULL);
++    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
++    IOMemoryMap *map = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    OSSafeReleaseNULL(md);
++    if (!c.lock || !c.dma || !map) { IOLog("[medion-cam] no memory\n"); return false; }
++    uint8_t *v = static_cast<uint8_t *>(c.dma->getBytesNoCopy());
++    const uint64_t pa = c.dma->getPhysicalAddress();
++    bzero(v, kCamDmaBytes);
++    c.tag = reinterpret_cast<softir::Retag (*)[32]>(v + 32768u);
++    c.st.hw = reinterpret_cast<volatile softir::Trb *>(v);
++    c.st.hwPhys = pa;
++    uint64_t *erst = reinterpret_cast<uint64_t *>(v + 16384u);
++    erst[0] = pa; erst[1] = softir::kTrbs;
++    c.erstPhys = pa + 16384u;
++    c.mmio = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++    c.capVer = capVer; c.hcs1 = hcs1; c.rts = rtsOff & ~0x1fu; c.ctxSize = (hcc1 & 4u) ? 64u : 32u;
++    c.st.controllerReset();
++    c.ready = 1;
++    IOLog("[medion-cam] %s: 3 software interrupters (MaxIntrs=%u rts=%#x ring=%#llx ctx=%u)\n", desc.name,
++          (hcs1 >> 8) & 0x7ffu, c.rts, (unsigned long long)pa, c.ctxSize);
++    return true;
++}
++
++// Register set of an interrupter? base is the runtime base only for these; doorbells use their own base.
++static bool camIr(const void *self, uint64_t base, uint32_t off, uint32_t *n, uint32_t *reg)
++{
++    if (!gCam.va || self != gCam.owner || base != gCam.va + gCam.rts || off < 0x20u || off >= 0x80u) return false;
++    *n = (off - 0x20u) >> 5; *reg = off & 0x1fu;
++    return true;
++}
++
++static void camArmHardware() // lock held; the controller is halted
++{
++    const uint32_t ir0 = gCam.rts + 0x20u;
++    mmioWrite32(gCam.mmio, ir0 + 0x08u, 1u);
++    mmioWrite64HiLo(gCam.mmio, ir0 + 0x18u, gCam.st.hwErdp());
++    mmioWrite64HiLo(gCam.mmio, ir0 + 0x10u, gCam.erstPhys);
++    mmioWrite32(gCam.mmio, ir0 + 0x00u, 3u);
++}
++
++static uint32_t camEpType(uint32_t control) // poll thread only
++{
++    auto &c = gCam;
++    const uint32_t slot = control >> 24, ep = (control >> 16) & 0x1fu;
++    const uint64_t dcbaap = c.dcbaap & ~0x3fULL;
++    if (!slot || slot > 64u || !ep || !dcbaap) return 0;
++    if (c.dcbaaFor != dcbaap) {
++        OSSafeReleaseNULL(c.dcbaaMap);
++        c.dcbaaMap = camMap(dcbaap, 65u * 8u, kIOMapReadOnly);
++        c.dcbaaFor = c.dcbaaMap ? dcbaap : 0;
++    }
++    if (!c.dcbaaMap) return 0;
++    const uint64_t ctx = reinterpret_cast<volatile const uint64_t *>(c.dcbaaMap->getVirtualAddress())[slot] & ~0x3fULL;
++    if (!ctx) return 0;
++    if (c.ctxFor[slot] != ctx) {
++        OSSafeReleaseNULL(c.ctxMap[slot]);
++        c.ctxMap[slot] = camMap(ctx, 32u * c.ctxSize, kIOMapReadOnly);
++        c.ctxFor[slot] = c.ctxMap[slot] ? ctx : 0;
++    }
++    if (!c.ctxMap[slot]) return 0;
++    const auto *e = reinterpret_cast<volatile const uint32_t *>(c.ctxMap[slot]->getVirtualAddress() + ep * c.ctxSize);
++    return (e[1] >> 3) & 7u;
++}
++
++// Video packets: how many carry more than the 12-byte UVC header. The TRB is read back for its length.
++static void camCountIso(const softir::Trb &e) // poll thread only
++{
++    auto &c = gCam;
++    const uint32_t cc = e.status >> 24, left = e.status & 0xffffffu;
++    if (cc == 14u || cc == 15u) { c.isoOver++; return; }
++    if (cc != 1u && cc != 13u) { c.isoErr++; return; }
++    const bool second = cc == 1u && c.isoShort && e.param == c.isoShort + 16u; // same packet reported again at its last TRB
++    c.isoShort = cc == 13u ? e.param : 0;
++    if (second) return;
++    CamMem m;
++    const uint32_t len = m.rd32((e.param & ~0xfULL) + 8u) & 0x1ffffu, got = len > left ? len - left : 0u;
++    c.isoTds++;
++    if (got > 12u) { c.isoFilled++; c.isoBytes += got; }
++    if (got > c.isoMax) c.isoMax = got;
++}
++
++static void camReportIso(const char *tag)
++{
++    auto &c = gCam;
++    IOLog("[medion-cam] %s video: packets=%llu with picture data=%llu (%llu bytes, largest %u) ran dry=%u errors=%u wake-ups=%llu longest block=%llu us\n", tag,
++          c.isoTds, c.isoFilled, c.isoBytes, c.isoMax, c.isoOver, c.isoErr, c.isoSignals, (unsigned long long)([&] { uint64_t ns = 0; absolutetime_to_nanoseconds(c.block, &ns); return ns / 1000u; }()));
++}
++
++static void camPump() // poll thread only
++{
++    auto &c = gCam;
++    for (uint32_t n = 0; n < softir::kCount; n++) {
++        softir::Ring &r = c.st.ir[n];
++        const uint64_t base = r.fresh ? 0 : r.base;
++        if (!base || r.vaFor == base) continue;
++        IOMemoryMap *map = camMap(base, softir::kTrbs * 16u, 0);
++        IOLog("[medion-cam] channel %u ring %#llx %s\n", n, (unsigned long long)base, map ? "mapped" : "MAP FAILED");
++        if (!map) { IOSleep(100); continue; }
++        IOInterruptState is = IOSimpleLockLockDisableInterrupt(c.lock);
++        IOMemoryMap *old = c.ringMap[n];
++        c.ringMap[n] = map;
++        r.va = reinterpret_cast<volatile softir::Trb *>(map->getVirtualAddress());
++        r.vaFor = base;
++        IOSimpleLockUnlockEnableInterrupt(c.lock, is);
++        OSSafeReleaseNULL(old);
++    }
++    const uint32_t psc = mmioRead32(c.mmio, 0x420u);
++    if (psc != c.psc) {
++        if (camLog()) IOLog("[medion-cam] %ums port %#x -> %#x\n", camMs(), c.psc, psc);
++        c.psc = psc;
++    }
++    bool moved = false;
++    for (uint32_t i = 0; i < softir::kTrbs; i++) {
++        softir::Trb e;
++        IOInterruptState is = IOSimpleLockLockDisableInterrupt(c.lock);
++        const bool have = c.st.peek(&e);
++        const uint32_t gen = c.st.gen;
++        IOSimpleLockUnlockEnableInterrupt(c.lock, is);
++        if (!have) break;
++        const uint32_t type = (e.control >> 10) & 0x3fu, cc = e.status >> 24;
++        const uint32_t n = softir::route(e.control, type == 32u ? camEpType(e.control) : 0u);
++        is = IOSimpleLockLockDisableInterrupt(c.lock);
++        const bool ok = gen == c.st.gen && c.st.deliver(n, e);
++        IOSimpleLockUnlockEnableInterrupt(c.lock, is);
++        if (!ok) break;
++        moved = true;
++        c.types[type]++;
++        const bool err = cc != 1u && cc != 13u;
++        if (err) c.errors++;
++        if (n == 2u) camCountIso(e);
++        const bool quiet = (n == 2u && c.isoTds + c.isoOver > 20u && !(cc != 15u && err && c.isoErr < 20u)) || (!err && (type == 39u || (type == 32u && c.types[32] > 200u))); // 39 = clock wrap, every 2 s
++        if (!quiet && camLog()) {
++            const uint32_t cmd = type == 33u && camRam(e.param) ? (ml_phys_read_word_64((e.param & ~0xfULL) + 12u) >> 10) & 0x3fu : 0u;
++            IOLog("[medion-cam] %ums event type=%u cc=%u slot=%u ep=%u cmd=%u left=%u -> channel %u\n", camMs(), type, cc,
++                  e.control >> 24, (e.control >> 16) & 0x1fu, cmd, e.status & 0xffffffu, n);
++        }
++    }
++    if (c.isoTds != c.isoSeen) {                 // after a pause a new stream gets its own lines
++        if (camMs() - c.isoSeenMs >= 3000u) { c.isoLines = 0; c.block = 0; }
++        c.isoSeen = c.isoTds; c.isoSeenMs = camMs();
++    }
++    if (c.isoTds != c.isoShown && c.isoLines < 30u && camMs() - c.isoMs >= 2000u) {
++        c.isoMs = camMs(); c.isoShown = c.isoTds; c.isoLines++;
++        camReportIso("streaming");
++    }
++    if (moved) {
++        IOInterruptState is = IOSimpleLockLockDisableInterrupt(c.lock);
++        if (c.st.hwReady) mmioWrite64HiLo(c.mmio, c.rts + 0x38u, c.st.hwErdp());
++        IOSimpleLockUnlockEnableInterrupt(c.lock, is);
++    }
++}
++
+ } // namespace
+ 
+ // ---------------------------------------------------------------------------
+@@ -591,6 +838,7 @@ public:
+     IOReturn unregisterInterrupt(int source) override;
+     IOReturn enableInterrupt(int source) override;
+     IOReturn disableInterrupt(int source) override;
++    uint32_t busNumber() const { return fBusNum; }
+ 
+ private:
+     static void pollThreadEntry(void *arg, wait_result_t);
+@@ -742,11 +990,17 @@ void X1EUsbXhciNub::pollLoop()
+         }
+     }
+ 
++    const bool cam = fBusNum == 1u && gCam.ready;
+     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
++        if (cam) camPump();
+         for (int s = 0; s < 3; s++) {
+             if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
+                 bool fire = true;
+-                if (base && rtsOff >= 0x20u) {
++                if (cam) {
++                    IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCam.lock);
++                    fire = (gCam.st.ir[s].iman & 2u) && gCam.st.pending(static_cast<uint32_t>(s));
++                    IOSimpleLockUnlockEnableInterrupt(gCam.lock, is);
++                } else if (base && rtsOff >= 0x20u) {
+                     uint32_t irBase = rtsOff + 0x20u + static_cast<uint32_t>(s) * 0x20u;
+                     uint32_t iman = mmioRead32(base, irBase + 0x00u);
+                     uint32_t erdpLo = mmioRead32(base, irBase + 0x18u);
+@@ -764,8 +1018,16 @@ void X1EUsbXhciNub::pollLoop()
+                     void *ref = fIrq[s].refCon;
+                     if (fn) {
+                         boolean_t prev = ml_set_interrupts_enabled(FALSE);
++                        const uint64_t t0 = cam ? mach_absolute_time() : 0;
+                         fn(tgt, ref, this, s);
++                        if (cam && mach_absolute_time() - t0 > gCam.block) gCam.block = mach_absolute_time() - t0;
+                         ml_set_interrupts_enabled(prev);
++                        if (s == 2) {
++                            if (auto *src = OSDynamicCast(IOFilterInterruptEventSource, tgt)) {
++                                src->signalInterrupt();
++                                if (cam) gCam.isoSignals++;
++                            }
++                        }
+                     }
+                 }
+             }
+@@ -1219,6 +1481,16 @@ public:
+         return found;
+     }
+ 
++    bool start(IOService *provider) override
++    {
++        auto *nub = OSDynamicCast(X1EUsbXhciNub, provider);
++        const bool cam = nub && gCam.ready && nub->busNumber() == 1u;
++        if (cam) { gCam.va = 0; gCam.owner = this; }
++        const bool ok = AppleUSBXHCI::start(provider);
++        if (cam) IOLog("[medion-cam] AppleUSBXHCI::start = %u (window %s)\n", ok ? 1u : 0u, gCam.va ? "found" : "NOT FOUND");
++        return ok;
++    }
++
+     // Slot 292: desired power state = 3 (on)
+     uint32_t XHCI_DESIRED_POWER() override { return 3; }
+ 
+@@ -1226,12 +1498,32 @@ public:
+     uint32_t regRead32(uint64_t base, uint32_t offset) override
+     {
+         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
+-        return r[offset / 4u];
++        uint32_t n, reg;
++        if (camIr(this, base, offset, &n, &reg)) {
++            IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCam.lock);
++            const uint32_t v = gCam.st.read32(n, reg);
++            IOSimpleLockUnlockEnableInterrupt(gCam.lock, is);
++            return v;
++        }
++        const uint32_t value = r[offset / 4u];
++        if (this == gCam.owner) {
++            // AppleUSBXHCI caches the capability registers from offset 0 up before it uses anything else
++            if (!gCam.va && offset == 0u && value == gCam.capVer) gCam.va = base;
++            if (gCam.va == base && offset == 4u && value == gCam.hcs1) return (value & ~(0x7ffu << 8)) | (3u << 8);
++        }
++        return value;
+     }
+ 
+     // Slot 419: split 64-bit read (low half first)
+     uint64_t XHCI_READ64(void *base, uint32_t offset) override
+     {
++        uint32_t n, reg;
++        if (camIr(this, reinterpret_cast<uint64_t>(base), offset, &n, &reg)) {
++            IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCam.lock);
++            const uint64_t v = gCam.st.read64(n, reg);
++            IOSimpleLockUnlockEnableInterrupt(gCam.lock, is);
++            return v;
++        }
+         volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
+         uint32_t lo = r[offset / 4u];
+         uint32_t hi = r[(offset + 4u) / 4u];
+@@ -1247,9 +1539,29 @@ public:
+     void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
+     {
+         uint32_t orig = value;
++        uint32_t n, reg;
++        if (camIr(this, base, offset, &n, &reg)) {
++            IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCam.lock);
++            gCam.st.write32(n, reg, value);
++            IOSimpleLockUnlockEnableInterrupt(gCam.lock, is);
++            return;
++        }
+         uint32_t regOff = static_cast<uint32_t>((base + offset) & 0x7fffu);
+-        bool isPortSc = (regOff >= 0x420u && regOff < 0x4A0u && ((regOff - 0x420u) & 0xFu) == 0u);
+-        if (regOff == 0x20u) {
++        const bool cam = this == gCam.owner && gCam.va;
++        if (cam) {
++            regOff = static_cast<uint32_t>(base + offset - gCam.va);
++            if (base == gCam.va + 0x480u && offset <= 0x100u) camDoorbell(offset / 4u, value);
++            else if (regOff == 0x20u && camLog()) IOLog("[medion-cam] %ums USBCMD=%#x\n", camMs(), value);
++            if (regOff == 0x20u && (value & 2u)) { // HCRST: every interrupter starts over
++                IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCam.lock);
++                gCam.st.controllerReset();
++                bzero(gCam.tag, kCamTagBytes);
++                IOSimpleLockUnlockEnableInterrupt(gCam.lock, is);
++            }
++        }
++        bool isPortSc = (regOff >= 0x420u && regOff < 0x4A0u && ((regOff - 0x420u) & 0xFu) == 0u) &&
++                        (!cam || regOff == 0x420u); // one port here; doorbells follow at 0x480
++        if (regOff == 0x20u && !cam) { // the working controllers run with EU3S set (the filter misses them)
+             // USBCMD: clear EU3S (bit 10)
+             value &= ~(1u << 10);
+         } else if (isPortSc) {
+@@ -1270,6 +1582,14 @@ public:
+     // Slot 421: split 64-bit write (high half first: DWC3 write-64-hi-lo-quirk)
+     void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override
+     {
++        uint32_t n, reg;
++        if (camIr(this, reinterpret_cast<uint64_t>(base), offset, &n, &reg)) {
++            IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCam.lock);
++            if (gCam.st.write64(n, reg, value)) camArmHardware();
++            IOSimpleLockUnlockEnableInterrupt(gCam.lock, is);
++            return;
++        }
++        if (this == gCam.owner && gCam.va && reinterpret_cast<uint64_t>(base) + offset == gCam.va + 0x50u) gCam.dcbaap = value;
+         volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
+         r[(offset + 4u) / 4u] = static_cast<uint32_t>(value >> 32);
+         __asm__ volatile("dsb sy" ::: "memory");
+@@ -1362,13 +1682,13 @@ void X1EUsbManager::sampleClockConfig(const char *key)
+ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+ {
+     X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
+-    const uint32_t delaysSec[3] = { 8u, 17u, 35u };
+-    const char *tags[3] = { "t+8s", "t+25s", "t+60s" };
+-    for (int i = 0; i < 3; i++) {
++    const uint32_t delaysSec[6] = { 8u, 17u, 35u, 60u, 120u, 240u };
++    const char *tags[6] = { "t+8s", "t+25s", "t+60s", "t+2m", "t+4m", "t+8m" };
++    for (int i = 0; i < 6; i++) {
+         IOSleep(delaysSec[i] * 1000u);
+ #if X1E_USB4_PORT2
+         const char *keys[] = { "X1EUsb4GccV1At8", "X1EUsb4GccV1At25", "X1EUsb4GccV1At60" };
+-        self->sampleClockConfig(keys[i]);
++        if (i < 3) self->sampleClockConfig(keys[i]);
+ #endif
+ #if X1E_USB_TOUCH_TEST
+         if (!gUsbTouchTestRegistered) {
+@@ -1386,6 +1706,12 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+     IOLog("[x1e-usb] === diag %s (read64=%llu write64=%llu) ===\n",
+           tag, (unsigned long long)gXhciReads64, (unsigned long long)gXhciWrites64);
+ 
++    if (gCam.ready)
++        IOLog("[medion-cam] %s events: transfer=%llu command=%llu port=%llu other=%llu errors=%u | channels %llu/%llu/%llu pending %u%u%u hwIdx=%u doorbells=%llu retagged=%llu\n",
++              tag, gCam.types[32], gCam.types[33], gCam.types[34], gCam.types[37] + gCam.types[38] + gCam.types[39], gCam.errors,
++              gCam.st.ir[0].events, gCam.st.ir[1].events, gCam.st.ir[2].events,
++              gCam.st.pending(0), gCam.st.pending(1), gCam.st.pending(2), gCam.st.hwIdx, gCam.doorbells, gCam.retagged);
++    if (gCam.isoTds) camReportIso(tag);
+     // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
+     for (const auto &desc : kControllers) {
+ #if X1E_USB4_HANDOFF
+@@ -1411,6 +1737,8 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+                   desc.name, cmd, sts, (unsigned long long)dcbaap);
+             for (uint32_t p = 0; p < maxPorts && p < 8u; p++) {
+                 uint32_t psc = mmioRead32(base, capLen + 0x400u + p * 0x10u);
++                if (desc.busNum == 1u)
++                    IOLog("[medion-usb]   %s %s port[%u] PORTSC=%#x\n", desc.name, tag, p + 1, psc);
+                 if (psc & 1u) {
+                     IOLog("[x1e-usb]     port[%u] CONNECTED: PORTSC=%#x (PED=%u PP=%u SPD=%u PLS=%u)\n",
+                           p + 1, psc, (psc >> 1) & 1u, (psc >> 9) & 1u, (psc >> 10) & 0xfu, (psc >> 5) & 0xfu);
+@@ -1527,6 +1855,31 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+         m->release();
+     }
+     IOLog("[x1e-usb]   summary %s: %u USB devices, %u Ethernet interfaces\n", tag, usbCount, netCount);
++    unsigned busyCount = 0, below = 0;
++    if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
++        while (OSObject *o = it->getNextObject()) {
++            IOService *sv = OSDynamicCast(IOService, o);
++            if (!sv) continue;
++            const uint32_t busy = sv->getBusyState();
++            bool cam = false;
++            IORegistryEntry *up = sv;
++            for (int d = 0; up && d < 12 && !cam; d++, up = up->getParentEntry(gIOServicePlane)) {
++                OSNumber *vid = OSDynamicCast(OSNumber, up->getProperty("idVendor"));
++                cam = vid && vid->unsigned32BitValue() == 0x1bcfu;
++            }
++            const bool media = sv->metaCast("IOMedia") != nullptr;
++            if (!busy && !cam && !media) continue;
++            if (busy) busyCount++;
++            if (cam) below++;
++            if (busyCount + below > 60u) continue;
++            OSString *bsd = OSDynamicCast(OSString, sv->getProperty("BSD Name"));
++            IOLog("[medion-busy] %s busy=%u %s <%s> id=%#llx%s%s%s\n", tag, busy, sv->getName(), sv->getMetaClass()->getClassName(),
++                  (unsigned long long)sv->getRegistryEntryID(), cam ? " (camera)" : "", bsd ? " disk=" : "", bsd ? bsd->getCStringNoCopy() : "");
++        }
++        const bool whole = it->isValid();
++        it->release();
++        IOLog("[medion-busy] %s: %u busy, %u camera entries, list %s\n", tag, busyCount, below, whole ? "complete" : "changed while reading");
++    }
+ }
+ 
+ bool X1EUsbManager::start(IOService *provider)
+@@ -1609,6 +1962,18 @@ bool X1EUsbManager::start(IOService *provider)
+               desc.name, (unsigned long long)desc.phys, hciVer, capLen, maxSlots, maxPorts,
+               usbcmd, usbsts, gctl, prtCapDir, snpsid);
+ 
++        // Medion: read-only capability facts (webcam controller usb_2). AppleUSBXHCI needs MaxIntrs >= 3.
++        IOLog("[medion-usb] %s hcs1=%#x MaxIntrs=%u hcs2=%#x hcs3=%#x hcc1=%#x dboff=%#x rtsoff=%#x hcc2=%#x\n",
++              desc.name, hcs1, (hcs1 >> 8) & 0x7ffu, mmioRead32(base, 0x08u), mmioRead32(base, 0x0cu),
++              mmioRead32(base, 0x10u), mmioRead32(base, 0x14u), mmioRead32(base, 0x18u), mmioRead32(base, 0x1cu));
++        for (uint32_t x = (mmioRead32(base, 0x10u) >> 16) * 4u, n = 0; x >= 0x20u && x + 0x10u <= kXhciWindowBytes && n < 12u; n++) {
++            const uint32_t c0 = mmioRead32(base, x);
++            IOLog("[medion-usb]   %s xcap @%#x id=%u %#x %#x %#x\n", desc.name, x, c0 & 0xffu, c0,
++                  mmioRead32(base, x + 4u), mmioRead32(base, x + 8u));
++            const uint32_t next = ((c0 >> 8) & 0xffu) * 4u;
++            if (!next) break;
++            x += next;
++        }
+ #if X1E_USB4_HANDOFF
+         // 两次检查都通过才回执。条件变化或映射失败时仍隔离，禁止落回普通写路径。
+         if (excluded) {
+@@ -1683,6 +2048,10 @@ bool X1EUsbManager::start(IOService *provider)
+                 }
+                 IOLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
+             }
++            uint32_t camOn = 1u;
++            PE_parse_boot_argn("x1e-usb-cam", &camOn, sizeof(camOn));
++            if (desc.busNum == 1u && camOn && ((hcs1 >> 8) & 0x7ffu) < softir::kCount && capLen == 0x20u && maxPorts == 1u)
++                camPrepare(desc, capVer, hcs1, mmioRead32(base, 0x10u), mmioRead32(base, 0x18u));
+             validMask[idx] = true;
+             connectedMask[idx] = hasConnectedPort;
+             validSids[validCount++] = desc.smmuSid;
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index e1c201a..6752a76 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -1249,7 +1249,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_plist, CTLTYPE_OPAQUE | CTLFLAG_RD
+                   (void *)"org.x1e.wifi.supplicant.plist", 0, addonFileSysctl, "", "X1E W5: launchd job for the supplicant");
+ 
+ // W9/W10: non-root readable telemetry snapshot (worker updates under lock; sysctl only copies).
+-char gStatsText[2048] = "initializing\n";
++char gStatsText[1280] = "initializing\n";
+ size_t gStatsLen = 13;
+ IOSimpleLock *gStatsLock = nullptr;
+ 

@@ -1,0 +1,603 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Tue, 29 Dec 2026 10:41:48 +0000
+Subject: [PATCH] power: SSD and Wi-Fi sleep between uses on battery
+
+PCIe ASPM L1 with the substates the firmware prepared, NVMe APST (states that wake within 0.1 s), Wi-Fi station power
+save. All handled by the hardware: any access wakes it. Follows the battery saver, off on the charger, off for good with
+x1e-link-save=0. The kernel log goes to the SSD once a minute and only its new part, instead of 512 KB every 3 s, plus at
+power-off, restart and panic.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-bt/X1EBluetooth.cpp    |   2 +-
+ .../native-display/X1EGopDisplay.cpp          |   6 +
+ tools/stage1-kc/native-nvme/X1ELinkPower.h    | 109 +++++++++++++
+ tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp  | 153 +++++++++++++++++-
+ tools/stage1-kc/native-wifi/X1ELinkPower.h    | 109 +++++++++++++
+ tools/stage1-kc/native-wifi/X1EWifi.cpp       |  55 +++++++
+ 6 files changed, 428 insertions(+), 6 deletions(-)
+ create mode 100644 tools/stage1-kc/native-nvme/X1ELinkPower.h
+ create mode 100644 tools/stage1-kc/native-wifi/X1ELinkPower.h
+
+diff --git a/tools/stage1-kc/native-bt/X1EBluetooth.cpp b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+index 6d1d77d..4b26758 100644
+--- a/tools/stage1-kc/native-bt/X1EBluetooth.cpp
++++ b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+@@ -59,7 +59,7 @@ static constexpr uint32_t kGpioWcn3p3   = 214u;
+ 
+ static constexpr size_t kLogRingBytes   = 64 * 1024;
+ static constexpr size_t kHciRingBytes   = 64 * 1024;
+-static constexpr size_t kHostPendingMax = 8192;
++static constexpr size_t kHostPendingMax = 7680;
+ 
+ struct MmioRegion {
+     IOMemoryMap *map = nullptr;
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index d0e6965..ca91b5d 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -2363,6 +2363,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW |
+             nullptr, 0, x1eInputBoostSysctl, "I",
+             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
+ 
++extern "C" uint32_t x1e_idle_state;                       // osfmk/arm64/cpu.c
+ static volatile int gX1ESaver = 2;                       // 0 off, 1 always, 2 while on battery
+ static volatile bool gX1EOnBattery = false;              // set where the battery report is decoded
+ static x1e_saver::Cluster gX1ESaverClusters[3] = {};
+@@ -2416,6 +2417,11 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+     const int saverMode = __atomic_load_n(&gX1ESaver, __ATOMIC_RELAXED);
+     const bool saver = saverMode == 1 || (saverMode == 2 && __atomic_load_n(&gX1EOnBattery, __ATOMIC_RELAXED));
+     if (shared) __atomic_store_n(&shared->batterySaver, saver ? 1u : 0u, __ATOMIC_RELAXED);   // graphics and USB follow
++    static int lastSaver = -1;
++    if (lastSaver != static_cast<int>(saver)) {                                             // only on a change: the switch stays usable by hand
++        if (saver || lastSaver == 1) __atomic_store_n(&x1e_idle_state, saver ? 2u : 0u, __ATOMIC_RELEASE);   // 2: core and cluster
++        lastSaver = static_cast<int>(saver);
++    }
+     const bool animBoost = !saver && (gX1ECpuAnimStreak >= 3u);
+ 
+     if (gov == 3) {
+diff --git a/tools/stage1-kc/native-nvme/X1ELinkPower.h b/tools/stage1-kc/native-nvme/X1ELinkPower.h
+new file mode 100644
+index 0000000..2d9b66a
+--- /dev/null
++++ b/tools/stage1-kc/native-nvme/X1ELinkPower.h
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// PCIe link sleep (ASPM L1) between a root port and its device, SSD power state table (NVMe APST) and the log ring's changed part.
++// Written from the PCIe and NVMe specifications. Pure logic, see test-linkpower.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace linkpower {
++static constexpr uint32_t kParfPmCtrl = 0x20u, kParfNoL1 = 1u << 5;         // Qualcomm wrapper: "request not to enter L1"
++static constexpr uint32_t kParfCntL1 = 0xc0cu, kParfCntL11 = 0xc84u, kParfCntL12 = 0xc88u;
++static constexpr uint32_t kSubAspm = 0xcu;                                   // L1SS control 1: ASPM L1.2 and L1.1
++
++template <class M> uint32_t findCap(const M &m, uint32_t id) {
++    if (!((m.r32(4u) >> 16) & 0x10u)) return 0;
++    uint32_t p = m.r32(0x34u) & 0xfcu;
++    for (int i = 0; p >= 0x40u && i < 48; i++) { const uint32_t h = m.r32(p); if ((h & 0xffu) == id) return p; p = (h >> 8) & 0xfcu; }
++    return 0;
++}
++template <class M> uint32_t findExt(const M &m, uint32_t id) {
++    uint32_t p = 0x100u;
++    for (int i = 0; p >= 0x100u && p < 0xf00u && i < 48; i++) {
++        const uint32_t h = m.r32(p);
++        if (!h || h == 0xffffffffu) return 0;
++        if ((h & 0xffffu) == id) return p;
++        p = (h >> 20) & 0xffcu;
++    }
++    return 0;
++}
++struct Link {
++    bool known = false;
++    uint32_t rpCap = 0, epCap = 0, rpSub = 0, epSub = 0, rpLink = 0, epLink = 0;
++    uint32_t rpCtl0 = 0, epCtl0 = 0, rpSub0 = 0, epSub0 = 0, parf0 = 0;     // what the firmware left
++    int level = 0;
++
++    template <class M> bool look(const M &rp, const M &ep, const M &parf) {
++        if (known) return true;
++        const uint32_t id = ep.r32(0);
++        if (!id || id == 0xffffffffu) return false;
++        rpCap = findCap(rp, 0x10u); epCap = findCap(ep, 0x10u);
++        if (!rpCap || !epCap) return false;
++        rpSub = findExt(rp, 0x1eu); epSub = findExt(ep, 0x1eu);
++        rpLink = rp.r32(rpCap + 0xcu); epLink = ep.r32(epCap + 0xcu);
++        rpCtl0 = rp.r32(rpCap + 0x10u) & 0xffffu; epCtl0 = ep.r32(epCap + 0x10u) & 0xffffu;
++        rpSub0 = rpSub ? rp.r32(rpSub + 8u) : 0; epSub0 = epSub ? ep.r32(epSub + 8u) : 0;
++        parf0 = parf.r32(kParfPmCtrl);
++        return known = true;
++    }
++    bool deepReady() const { return rpSub && epSub && (rpSub0 & kSubAspm) && (rpSub0 & kSubAspm) == (epSub0 & kSubAspm); }
++    // status half is written as 0: its set bits are write-one-to-clear
++    template <class M> static void ctl(const M &m, uint32_t cap, uint32_t base, uint32_t aspm) { m.w32(cap + 0x10u, (base & 0xfffcu) | aspm); }
++
++    // 0 off, 1 L1, 2 L1 with the substates the firmware prepared. Returns the level reached, negative on refusal. Nobody may use the device meanwhile.
++    template <class M> int set(const M &rp, const M &ep, const M &parf, int want) {
++        if (want < 0 || want > 2 || !look(rp, ep, parf)) return -1;
++        if (want && (!(rpLink & 0x800u) || !(epLink & 0x800u))) return -2;   // one end cannot do L1
++        const uint32_t rc = rp.r32(rpCap + 0x10u), ec = ep.r32(epCap + 0x10u);
++        if (rc == 0xffffffffu || ec == 0xffffffffu) return -3;
++        ctl(ep, epCap, ec, 0u); ctl(rp, rpCap, rc, 0u);                      // device first when switching off
++        level = 0;
++        if (!want) { parf.w32(kParfPmCtrl, parf0); return 0; }
++        if (want == 2 && !deepReady()) want = 1;
++        const uint32_t sub = want == 2 ? kSubAspm : 0u;                      // substates may only change while L1 is off
++        if (epSub) ep.w32(epSub + 8u, (epSub0 & ~kSubAspm) | (epSub0 & sub));
++        if (rpSub) rp.w32(rpSub + 8u, (rpSub0 & ~kSubAspm) | (rpSub0 & sub));
++        parf.w32(kParfPmCtrl, parf0 & ~kParfNoL1);
++        ctl(rp, rpCap, rc, 2u); ctl(ep, epCap, ec, 2u);                      // root port first when switching on
++        if ((rp.r32(rpCap + 0x10u) & 3u) != 2u || (ep.r32(epCap + 0x10u) & 3u) != 2u) {
++            ctl(ep, epCap, ec, 0u); ctl(rp, rpCap, rc, 0u); parf.w32(kParfPmCtrl, parf0);
++            return -4;
++        }
++        return level = want;
++    }
++};
++
++// NVMe autonomous power state transitions from the Identify Controller page. Returns how many sleep states are used.
++static inline int apstTable(const uint8_t *id, uint64_t table[32], uint32_t maxLatencyUs) {
++    for (int i = 0; i < 32; i++) table[i] = 0;
++    const int last = id[263];
++    if (!(id[265] & 1u) || last > 31) return 0;
++    uint64_t target = 0; int used = 0;
++    for (int s = last; s >= 0; s--) {
++        table[s] = target;                                                   // from state s: the next deeper sleep state after its idle time
++        const uint8_t *d = id + 2048 + 32 * s;
++        if (!(d[3] & 2u)) continue;                                          // operational state
++        const uint64_t lat = uint64_t(d[4] | d[5] << 8 | d[6] << 16 | uint32_t(d[7]) << 24) + (d[8] | d[9] << 8 | d[10] << 16 | uint32_t(d[11]) << 24);
++        if (lat > maxLatencyUs) continue;
++        uint64_t ms = lat * 50u / 1000u;                                     // idle at least 50 times the wake-up cost
++        if (ms < 100u) ms = 100u; if (ms > 0xffffffu) ms = 0xffffffu;
++        target = uint64_t(s) << 3 | ms << 8; used++;
++    }
++    return used;
++}
++
++// The parts of the log area [0, total) that changed since the last write; header page always. Returns the number of ranges (1..3).
++struct Range { uint32_t off, len; };
++static inline int logRanges(uint32_t last, uint32_t cur, uint32_t hdr, uint32_t total, Range out[3]) {
++    const uint32_t cap = total - hdr, page = 4096u;
++    last = last > 1024u ? last - 1024u : 0;                                  // a slow writer may still have been filling in
++    if (cur < last || cur - last >= cap - 2u * page) { out[0] = { 0, total }; return 1; }
++    int n = 0; out[n++] = { 0, page };
++    uint32_t a = hdr + last % cap, left = cur - last;
++    while (left) {
++        const uint32_t part = left < total - a ? left : total - a;
++        const uint32_t from = a & ~(page - 1u), to = (a + part + page - 1u) & ~(page - 1u);
++        out[n++] = { from, to - from };
++        left -= part; a = hdr;
++    }
++    return n;
++}
++} // namespace linkpower
+diff --git a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+index 546d0a5..2e07079 100644
+--- a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
++++ b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+@@ -25,6 +25,12 @@
+ #include <libkern/OSByteOrder.h>
+ #include <mach/kmod.h>
+ #include <pexpert/pexpert.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <kern/clock.h>
++#include <sys/sysctl.h>
++#include "X1ELinkPower.h"
++#include "../native-display/X1EPlatformShared.h"
+ 
+ extern "C" {
+ extern char x1e_klog_early[16384];
+@@ -236,6 +242,21 @@ private:
+     uint32_t klog_last_pos_ = 0;
+     bool klog_ready_ = false;
+     static X1ENVMeBlock *s_instance_;
++    Mapping rp_, cfg_, parf_;
++    linkpower::Link link_;
++    uint64_t apst_[32] = {};
++    int apst_states_ = 0;
++    bool apst_on_ = false;
++    uint64_t log_bytes_ = 0;
++    static IOReturn powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
++public:
++    static X1ENVMeBlock *instance() { return s_instance_; }
++    int setApst(bool on);
++    int setLink(int level);
++    int linkLevel() const { return link_.level; }
++    bool apstOn() const { return apst_on_; }
++    int describe(char *buf, size_t n);
++private:
+     friend void x1e_klog_flush_now(void);
+     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
+         if (!write_enabled_ || nblks == 0) {
+@@ -338,15 +359,24 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
+ 
+     const uint32_t max_chunk_blks = (uint32_t)(kBounceBytes / block_size_);
+     const uint32_t total_blks = kLogRingTotalBytes / (uint32_t)block_size_;
+-    uint32_t done_blks = 0;
+-    while (done_blks < total_blks) {
+-        const uint32_t chunk = (total_blks - done_blks < max_chunk_blks) ? (total_blks - done_blks) : max_chunk_blks;
++    linkpower::Range parts[3] = { { 0, kLogRingTotalBytes } };
++    const int count = panic_ctx || klog_seq_ == 1 ? 1 :   /* the first write replaces the previous session's log */ linkpower::logRanges(klog_last_pos_, cur_pos, kLogRingHdrBytes, kLogRingTotalBytes, parts);
++    (void)total_blks;
++    bool wrote = true;
++    for (int p = 0; p < count && wrote; p++) {
++    uint32_t done_blks = parts[p].off / (uint32_t)block_size_;
++    const uint32_t end_blks = done_blks + parts[p].len / (uint32_t)block_size_;
++    while (done_blks < end_blks) {
++        const uint32_t chunk = (end_blks - done_blks < max_chunk_blks) ? (end_blks - done_blks) : max_chunk_blks;
+         const uint32_t bytes = chunk * (uint32_t)block_size_;
+         memcpy(bounce_.va, klog_page_ + done_blks * block_size_, bytes);
+         if (rw_blocks_locked(true, kLogRingFirstLba + done_blks, chunk) != 0) {
++            wrote = false;
+             break;
+         }
+         done_blks += chunk;
++        log_bytes_ += bytes;
++    }
+     }
+     if (panic_ctx) {
+         SQE fl = {};
+@@ -354,7 +384,7 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
+         fl.nsid = 1;
+         submit(io_, fl, nullptr);
+     }
+-    klog_last_pos_ = cur_pos;
++    if (wrote) klog_last_pos_ = cur_pos;
+     if (!panic_ctx) {
+         IOLockUnlock(io_lock_);
+     }
+@@ -365,7 +395,24 @@ X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+     auto *self = OSDynamicCast(X1ENVMeBlock, owner);
+     if (self) {
+-        self->flush_klog(false);
++        uint64_t up = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time(), &up);
++        static uint32_t tick = 0;
++        static int lastSaver = -1;
++        X1EPlatformShared *shared = x1ePlatformShared();
++        if (shared && up > 60ULL * NSEC_PER_SEC) {      // on battery: SSD and link sleep; only on a change, so the switches stay usable by hand
++            const int saver = __atomic_load_n(&shared->batterySaver, __ATOMIC_RELAXED) != 0u;
++            if (saver != lastSaver) {
++                uint32_t allowed = 1;
++                PE_parse_boot_argn("x1e-link-save", &allowed, sizeof(allowed));
++                if (allowed && (saver || lastSaver == 1)) {
++                    self->setApst(saver != 0);
++                    self->setLink(saver ? 2 : 0);
++                }
++                lastSaver = saver;
++            }
++        }
++        if (up < 180ULL * NSEC_PER_SEC || ++tick % 20u == 0u) self->flush_klog(false);  // later once a minute; a crash or power-off writes the rest
+         sender->setTimeoutMS(3000);
+     }
+ }
+@@ -445,6 +492,93 @@ X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
+     return -1;
+ }
+ 
++IOReturn
++X1ENVMeBlock::powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
++{
++    if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart || type == kIOMessageSystemWillSleep) {
++        auto *self = static_cast<X1ENVMeBlock *>(target);
++        self->flush_klog(false);
++        if (type != kIOMessageSystemWillSleep) self->setLink(0);        // the firmware gets the link as it left it
++        if (type != kIOMessageSystemWillSleep) self->setApst(false);
++    }
++    return kIOReturnSuccess;
++}
++
++int
++X1ENVMeBlock::setApst(bool on)
++{
++    if (on == apst_on_) return 0;
++    if (on && apst_states_ == 0) return -1;
++    DMA page;
++    if (!page.alloc(kPageSize)) return -2;
++    if (on) memcpy(page.va, apst_, sizeof(apst_));
++    IOFlushProcessorCache(kernel_task, (IOVirtualAddress)page.va, kPageSize);
++    __builtin_arm_dsb(0xf);
++    SQE c = {};
++    c.cdw0 = 0x09;                  // Set Features: Autonomous Power State Transition, until the next reset (not saved)
++    c.prp1 = page.pa;
++    c.cdw10 = 0x0c;
++    c.cdw11 = on ? 1u : 0u;
++    IOLockLock(io_lock_);
++    const int st = submit(admin_, c, nullptr);
++    IOLockUnlock(io_lock_);
++    if (st >= 0) page.release();    // after a timeout the SSD might still read it
++    if (st == 0) apst_on_ = on;
++    IOLog("[medion-ssd] sleep states %s: status %d\n", on ? "on" : "off", st);
++    return st;
++}
++
++int
++X1ENVMeBlock::setLink(int level)
++{
++    if (level == link_.level) return level;
++    if (!rp_.base && (!rp_.map_io(kEcamRootPort, 0x1000) || !cfg_.map_io(kEcamSSD, 0x1000) || !parf_.map_io(0x01bf8000ULL, 0x2000))) return -9;
++    IOLog("[medion-ssd] link sleep %d -> %d\n", link_.level, level);
++    flush_klog(false);
++    IOLockLock(io_lock_);           // no command is running while the link changes
++    const int r = link_.set(rp_, cfg_, parf_, level);
++    const uint32_t ready = bar_.r32(kCSTS);
++    IOLockUnlock(io_lock_);
++    IOLog("[medion-ssd] link sleep result %d, CSTS=%#x, before: ctl %#x/%#x sub %#x/%#x parf %#x cap %#x/%#x\n", r, ready, link_.rpCtl0,
++          link_.epCtl0, link_.rpSub0, link_.epSub0, link_.parf0, link_.rpLink, link_.epLink);
++    return r;
++}
++
++int
++X1ENVMeBlock::describe(char *buf, size_t n)
++{
++    int k = snprintf(buf, n, "states=%d/%s link=%d reads=%llu writes=%llu logKB=%llu", apst_states_, apst_on_ ? "on" : "off", link_.level,
++                     read_ops_, write_ops_, log_bytes_ >> 10);
++    if (rp_.base && link_.known && k > 0 && (size_t)k < n) {
++        k += snprintf(buf + k, n - (size_t)k, " ctl=%#x/%#x sub0=%#x/%#x L1=%u L1.1=%u L1.2=%u", rp_.r32(link_.rpCap + 0x10u), cfg_.r32(link_.epCap + 0x10u),
++                      link_.rpSub0, link_.epSub0, parf_.r32(linkpower::kParfCntL1), parf_.r32(linkpower::kParfCntL11), parf_.r32(linkpower::kParfCntL12));
++    }
++    return k;
++}
++
++static int ssdSleepSysctl(struct sysctl_oid *oidp, void *, int what, struct sysctl_req *req)
++{
++    X1ENVMeBlock *b = X1ENVMeBlock::instance();
++    if (!b) return ENXIO;
++    int v = what ? b->linkLevel() : (b->apstOn() ? 1 : 0);
++    const int error = sysctl_handle_int(oidp, &v, 0, req);
++    if (error || !req->newptr) return error;
++    if (v < 0 || v > (what ? 2 : 1)) return EINVAL;
++    return (what ? b->setLink(v) : b->setApst(v != 0)) < 0 ? EIO : 0;
++}
++static int ssdPowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    X1ENVMeBlock *b = X1ENVMeBlock::instance();
++    if (!b) return ENXIO;
++    char text[320];
++    b->describe(text, sizeof(text));
++    return SYSCTL_OUT(req, text, strlen(text) + 1);
++}
++SYSCTL_DECL(_debug);
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_apst, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, ssdSleepSysctl, "I", "SSD sleep states: 0 off, 1 on");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 1, ssdSleepSysctl, "I", "SSD link sleep: 0 off, 1 L1, 2 L1 substates");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, ssdPowerSysctl, "A", "SSD power facts");
++
+ bool
+ X1ENVMeBlock::adopt_controller()
+ {
+@@ -527,6 +661,10 @@ X1ENVMeBlock::adopt_controller()
+         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
+     }
+ 
++    apst_states_ = linkpower::apstTable(static_cast<const uint8_t *>(ident.va), apst_, 100000u);
++    IOLog("[medion-ssd] power states=%u apsta=%u usable sleep states=%d\n", static_cast<const uint8_t *>(ident.va)[263] + 1u,
++          static_cast<const uint8_t *>(ident.va)[265], apst_states_);
++
+     // Identify Namespace 1
+     {
+         bzero(ident.va, kPageSize);
+@@ -876,7 +1014,12 @@ X1ENVMeBlock::start(IOService *provider)
+     if (!io_lock_ || !adopt_controller()) {
+         return false;
+     }
++    if (!s_instance_) s_instance_ = this;
+     setup_klog_ring();
++    registerPrioritySleepWakeInterest(&X1ENVMeBlock::powerInterest, this, nullptr);
++    sysctl_register_oid(&sysctl__debug_x1e_nvme_apst);
++    sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm);
++    sysctl_register_oid(&sysctl__debug_x1e_nvme_power);
+ 
+     OSDictionary *protocol = OSDictionary::withCapacity(2);
+     OSDictionary *device = OSDictionary::withCapacity(2);
+diff --git a/tools/stage1-kc/native-wifi/X1ELinkPower.h b/tools/stage1-kc/native-wifi/X1ELinkPower.h
+new file mode 100644
+index 0000000..2d9b66a
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1ELinkPower.h
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// PCIe link sleep (ASPM L1) between a root port and its device, SSD power state table (NVMe APST) and the log ring's changed part.
++// Written from the PCIe and NVMe specifications. Pure logic, see test-linkpower.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace linkpower {
++static constexpr uint32_t kParfPmCtrl = 0x20u, kParfNoL1 = 1u << 5;         // Qualcomm wrapper: "request not to enter L1"
++static constexpr uint32_t kParfCntL1 = 0xc0cu, kParfCntL11 = 0xc84u, kParfCntL12 = 0xc88u;
++static constexpr uint32_t kSubAspm = 0xcu;                                   // L1SS control 1: ASPM L1.2 and L1.1
++
++template <class M> uint32_t findCap(const M &m, uint32_t id) {
++    if (!((m.r32(4u) >> 16) & 0x10u)) return 0;
++    uint32_t p = m.r32(0x34u) & 0xfcu;
++    for (int i = 0; p >= 0x40u && i < 48; i++) { const uint32_t h = m.r32(p); if ((h & 0xffu) == id) return p; p = (h >> 8) & 0xfcu; }
++    return 0;
++}
++template <class M> uint32_t findExt(const M &m, uint32_t id) {
++    uint32_t p = 0x100u;
++    for (int i = 0; p >= 0x100u && p < 0xf00u && i < 48; i++) {
++        const uint32_t h = m.r32(p);
++        if (!h || h == 0xffffffffu) return 0;
++        if ((h & 0xffffu) == id) return p;
++        p = (h >> 20) & 0xffcu;
++    }
++    return 0;
++}
++struct Link {
++    bool known = false;
++    uint32_t rpCap = 0, epCap = 0, rpSub = 0, epSub = 0, rpLink = 0, epLink = 0;
++    uint32_t rpCtl0 = 0, epCtl0 = 0, rpSub0 = 0, epSub0 = 0, parf0 = 0;     // what the firmware left
++    int level = 0;
++
++    template <class M> bool look(const M &rp, const M &ep, const M &parf) {
++        if (known) return true;
++        const uint32_t id = ep.r32(0);
++        if (!id || id == 0xffffffffu) return false;
++        rpCap = findCap(rp, 0x10u); epCap = findCap(ep, 0x10u);
++        if (!rpCap || !epCap) return false;
++        rpSub = findExt(rp, 0x1eu); epSub = findExt(ep, 0x1eu);
++        rpLink = rp.r32(rpCap + 0xcu); epLink = ep.r32(epCap + 0xcu);
++        rpCtl0 = rp.r32(rpCap + 0x10u) & 0xffffu; epCtl0 = ep.r32(epCap + 0x10u) & 0xffffu;
++        rpSub0 = rpSub ? rp.r32(rpSub + 8u) : 0; epSub0 = epSub ? ep.r32(epSub + 8u) : 0;
++        parf0 = parf.r32(kParfPmCtrl);
++        return known = true;
++    }
++    bool deepReady() const { return rpSub && epSub && (rpSub0 & kSubAspm) && (rpSub0 & kSubAspm) == (epSub0 & kSubAspm); }
++    // status half is written as 0: its set bits are write-one-to-clear
++    template <class M> static void ctl(const M &m, uint32_t cap, uint32_t base, uint32_t aspm) { m.w32(cap + 0x10u, (base & 0xfffcu) | aspm); }
++
++    // 0 off, 1 L1, 2 L1 with the substates the firmware prepared. Returns the level reached, negative on refusal. Nobody may use the device meanwhile.
++    template <class M> int set(const M &rp, const M &ep, const M &parf, int want) {
++        if (want < 0 || want > 2 || !look(rp, ep, parf)) return -1;
++        if (want && (!(rpLink & 0x800u) || !(epLink & 0x800u))) return -2;   // one end cannot do L1
++        const uint32_t rc = rp.r32(rpCap + 0x10u), ec = ep.r32(epCap + 0x10u);
++        if (rc == 0xffffffffu || ec == 0xffffffffu) return -3;
++        ctl(ep, epCap, ec, 0u); ctl(rp, rpCap, rc, 0u);                      // device first when switching off
++        level = 0;
++        if (!want) { parf.w32(kParfPmCtrl, parf0); return 0; }
++        if (want == 2 && !deepReady()) want = 1;
++        const uint32_t sub = want == 2 ? kSubAspm : 0u;                      // substates may only change while L1 is off
++        if (epSub) ep.w32(epSub + 8u, (epSub0 & ~kSubAspm) | (epSub0 & sub));
++        if (rpSub) rp.w32(rpSub + 8u, (rpSub0 & ~kSubAspm) | (rpSub0 & sub));
++        parf.w32(kParfPmCtrl, parf0 & ~kParfNoL1);
++        ctl(rp, rpCap, rc, 2u); ctl(ep, epCap, ec, 2u);                      // root port first when switching on
++        if ((rp.r32(rpCap + 0x10u) & 3u) != 2u || (ep.r32(epCap + 0x10u) & 3u) != 2u) {
++            ctl(ep, epCap, ec, 0u); ctl(rp, rpCap, rc, 0u); parf.w32(kParfPmCtrl, parf0);
++            return -4;
++        }
++        return level = want;
++    }
++};
++
++// NVMe autonomous power state transitions from the Identify Controller page. Returns how many sleep states are used.
++static inline int apstTable(const uint8_t *id, uint64_t table[32], uint32_t maxLatencyUs) {
++    for (int i = 0; i < 32; i++) table[i] = 0;
++    const int last = id[263];
++    if (!(id[265] & 1u) || last > 31) return 0;
++    uint64_t target = 0; int used = 0;
++    for (int s = last; s >= 0; s--) {
++        table[s] = target;                                                   // from state s: the next deeper sleep state after its idle time
++        const uint8_t *d = id + 2048 + 32 * s;
++        if (!(d[3] & 2u)) continue;                                          // operational state
++        const uint64_t lat = uint64_t(d[4] | d[5] << 8 | d[6] << 16 | uint32_t(d[7]) << 24) + (d[8] | d[9] << 8 | d[10] << 16 | uint32_t(d[11]) << 24);
++        if (lat > maxLatencyUs) continue;
++        uint64_t ms = lat * 50u / 1000u;                                     // idle at least 50 times the wake-up cost
++        if (ms < 100u) ms = 100u; if (ms > 0xffffffu) ms = 0xffffffu;
++        target = uint64_t(s) << 3 | ms << 8; used++;
++    }
++    return used;
++}
++
++// The parts of the log area [0, total) that changed since the last write; header page always. Returns the number of ranges (1..3).
++struct Range { uint32_t off, len; };
++static inline int logRanges(uint32_t last, uint32_t cur, uint32_t hdr, uint32_t total, Range out[3]) {
++    const uint32_t cap = total - hdr, page = 4096u;
++    last = last > 1024u ? last - 1024u : 0;                                  // a slow writer may still have been filling in
++    if (cur < last || cur - last >= cap - 2u * page) { out[0] = { 0, total }; return 1; }
++    int n = 0; out[n++] = { 0, page };
++    uint32_t a = hdr + last % cap, left = cur - last;
++    while (left) {
++        const uint32_t part = left < total - a ? left : total - a;
++        const uint32_t from = a & ~(page - 1u), to = (a + part + page - 1u) & ~(page - 1u);
++        out[n++] = { from, to - from };
++        left -= part; a = hdr;
++    }
++    return n;
++}
++} // namespace linkpower
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index 6752a76..a6b837d 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -71,6 +71,9 @@ extern void _disable_preemption(void);
+ extern void _enable_preemption(void);
+ void nw_wifi_rx_state(char *text, int size);
+ void nw_wifi_ring_state(char *text, int size);
++void nw_wifi_power_save(int on);
++int nw_wifi_power_save_state(void);
++void x1e_wifi_wake(void);
+ }
+ 
+ #include <IOKit/IODeviceTreeSupport.h>
+@@ -535,6 +538,13 @@ void *bMapPhys(uint64_t pa, size_t n)
+ }
+ 
+ Map gParf;
++}
++#include "X1ELinkPower.h"
++#include "../native-display/X1EPlatformShared.h"
++namespace {
++linkpower::Link gLink;
++volatile int gWantLink = 0, gWantPs = 0;
++int gLinkResult = 0;
+ uint32_t gLastLnk = 0, gLastLtssm = 0;
+ uint64_t gLinkChecks = 0;
+ void linkWatch(const char *where)
+@@ -1266,6 +1276,30 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+     IOSimpleLockUnlock(gStatsLock);
+     return SYSCTL_OUT(req, copy, n);
+ }
++int wifiPowerSysctl(struct sysctl_oid *oidp, void *arg1, int max, struct sysctl_req *req)
++{
++    volatile int *want = static_cast<volatile int *>(arg1);
++    int v = *want;
++    const int error = sysctl_handle_int(oidp, &v, 0, req);
++    if (error || !req->newptr) return error;
++    if (v < 0 || v > max) return EINVAL;
++    if (want == &gWantLink) gLinkResult = 0;
++    *want = v;
++    x1e_wifi_wake();
++    return 0;
++}
++int wifiPowerText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    char t[256];
++    int k = snprintf(t, sizeof(t), "ps=%d link=%d result=%d", nw_wifi_power_save_state(), gLink.level, gLinkResult);
++    if (gLink.known && k > 0)
++        snprintf(t + k, sizeof(t) - size_t(k), " ctl=%#x/%#x sub0=%#x/%#x L1=%u L1.1=%u L1.2=%u", gDbi.r32(gLink.rpCap + 0x10u), gCfg.r32(gLink.epCap + 0x10u),
++                 gLink.rpSub0, gLink.epSub0, gParf.r32(linkpower::kParfCntL1), gParf.r32(linkpower::kParfCntL11), gParf.r32(linkpower::kParfCntL12));
++    return SYSCTL_OUT(req, t, strlen(t) + 1);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int *>(&gWantPs), 1, wifiPowerSysctl, "I", "Wi-Fi power save");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int *>(&gWantLink), 2, wifiPowerSysctl, "I", "Wi-Fi link sleep: 0 off, 1 L1, 2 substates");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, wifiPowerText, "A", "Wi-Fi power facts");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                   nullptr, 0, statsSysctl, "", "X1E W10: Wi-Fi IRQ, worker, DMA, buffer & ring telemetry");
+ 
+@@ -1379,6 +1413,9 @@ void bsdServicesStart()
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_supplicant);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_ps);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_power);
+     x1e_wifi_awdl_register_sysctl();
+     const uint8_t *d;
+     size_t n;
+@@ -1455,6 +1492,24 @@ void worker(void *, wait_result_t)
+             continue;
+         }
+         uint64_t now = pNowMs();
++        if (gWantLink != gLink.level && gLinkResult >= 0 && gBoard.bar && nw_wifi_stats.stage >= 4) {
++            gLinkResult = gLink.set(gDbi, gCfg, gParf, gWantLink);
++            xlog("[medion-wifi] link sleep wanted %d result %d, before: ctl %#x/%#x sub %#x/%#x parf %#x cap %#x/%#x\n", gWantLink, gLinkResult,
++                 gLink.rpCtl0, gLink.epCtl0, gLink.rpSub0, gLink.epSub0, gLink.parf0, gLink.rpLink, gLink.epLink);
++            gWantLink = gLink.level;
++        }
++        {
++            static int lastSaver = -1;
++            X1EPlatformShared *shared = x1ePlatformShared();
++            const int saver = shared && __atomic_load_n(&shared->batterySaver, __ATOMIC_RELAXED) != 0u;
++            if (saver != lastSaver && nw_wifi_stats.stage >= 4) {
++                uint32_t allowed = 1;
++                PE_parse_boot_argn("x1e-link-save", &allowed, sizeof(allowed));
++                if (allowed && (saver || lastSaver == 1)) { gLinkResult = 0; gWantPs = saver; gWantLink = saver ? 2 : 0; }
++                lastSaver = saver;
++            }
++        }
++        nw_wifi_power_save(gWantPs);
+         if (gScanEv) {
+             gScanEv = 0;
+             xlog("control SCAN_DONE event (driver scans=%u)\n", nw_wifi_stats.scans);

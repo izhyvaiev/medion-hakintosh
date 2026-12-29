@@ -1,0 +1,179 @@
+--- a/xnu/osfmk/arm64/X1EIdle.h
++++ b/xnu/osfmk/arm64/X1EIdle.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: MIT
++ * Deeper CPU idle through the firmware (PSCI CPU_SUSPEND) instead of a plain WFI. All states used keep the core's registers
++ * (standby type), so the call returns like a WFI. Off (0) until debug.x1e_idle_state is set. Included by osfmk/arm64/cpu.c and,
++ * with X1E_IDLE_TEST, by the host test. */
++#include <stdint.h>
++#include <stdbool.h>
++#define X1E_IDLE_CPUS 16
++#define X1E_IDLE_STATES 4
++static const uint32_t x1e_idle_param[X1E_IDLE_STATES] = { 0, 0x00000004u /* core */, 0x01000044u /* core + cluster */, 0x01000054u /* cluster, deeper */ };
++static const uint32_t x1e_idle_worth_us[X1E_IDLE_STATES] = { 0, 1000, 3000, 8000 };      /* shorter pauses cost more than they save */
++struct x1e_idle_cpu { uint64_t avg, entries, ticks, refused; } __attribute__((aligned(128)));
++/* the deepest allowed state worth using for the time left, both by the next timer and by recent experience */
++static inline uint32_t
++x1e_idle_pick(uint32_t allowed, uint64_t left, uint64_t avg, uint64_t ticks_per_us)
++{
++	uint32_t s = allowed < X1E_IDLE_STATES ? allowed : 0;
++	uint64_t t = left < avg ? left : avg;
++	while (s && t < x1e_idle_worth_us[s] * ticks_per_us) {
++		s--;
++	}
++	return s;
++}
++/* a cluster may only be switched off by its last core; `in` counts this core too */
++static inline uint32_t
++x1e_idle_last(uint32_t s, uint32_t in)
++{
++	return s > 1 && in < 4 ? 1 : s;
++}
++static inline void
++x1e_idle_learn(struct x1e_idle_cpu *c, uint64_t dt)
++{
++	if (dt > 10000000000ULL) {
++		dt = 10000000000ULL;
++	}
++	c->avg = (c->avg * 3 + dt) / 4;
++}
+--- a/xnu/osfmk/arm64/cpu.c
++++ b/xnu/osfmk/arm64/cpu.c
+@@ -169,6 +169,70 @@
+ uint64_t virt_idle_entries, virt_wfi_entries, virt_wfi_ticks;
+ /* bring-up (pc-sample): how each cpu_idle() entry leaves - 0 disallowed, 1 WFE-recommendation, 2 proximate timer, 3 WFI */
+ uint64_t virt_idle_exit[4];
++/* deeper idle through the firmware, see X1EIdle.h */
++#include "X1EIdle.h"
++uint32_t x1e_idle_state = 0;
++int64_t x1e_idle_error = 0;
++struct x1e_idle_cpu x1e_idle_cpus[X1E_IDLE_CPUS];
++uint64_t x1e_idle_count[X1E_IDLE_STATES], x1e_idle_time[X1E_IDLE_STATES];
++static uint32_t x1e_idle_in[4];         /* cores of each cluster inside the firmware */
++
++int64_t
++x1e_psci_call(uint64_t function, uint64_t a)
++{
++	register uint64_t x0 __asm__("x0") = function;
++	register uint64_t x1 __asm__("x1") = a;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
++	    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
++	return (int64_t)x0;
++}
++
++/* interrupts are masked here; the firmware returns as soon as one is pending, like WFI */
++static void
++x1e_idle_wait(cpu_data_t *cdp)
++{
++	const uint64_t start = mach_absolute_time();
++	const uint32_t n = cdp->cpu_number, allowed = os_atomic_load(&x1e_idle_state, relaxed);
++	struct x1e_idle_cpu *c = n < X1E_IDLE_CPUS ? &x1e_idle_cpus[n] : NULL;
++	uint32_t s = 0;
++	if (allowed && c) {
++		s = x1e_idle_pick(allowed, cdp->rtcPop > start ? cdp->rtcPop - start : 0, c->avg, 24);
++	}
++	if (s) {
++		const uint64_t cntkctl = __builtin_arm_rsr64("CNTKCTL_EL1");
++		uint32_t *in = &x1e_idle_in[(__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 3];
++		s = x1e_idle_last(s, os_atomic_inc(in, acq_rel));
++		int64_t rc = (int32_t)x1e_psci_call(0xC4000001ULL, x1e_idle_param[s]);
++		if (rc == -3 && s > 1) {        /* a neighbour woke up just now */
++			c->refused++;
++			s = 1;
++			rc = (int32_t)x1e_psci_call(0xC4000001ULL, x1e_idle_param[s]);
++		}
++		os_atomic_dec(in, acq_rel);
++		__builtin_arm_wsr64("CNTKCTL_EL1", cntkctl);
++		__builtin_arm_isb(ISB_SY);
++		if (rc != 0) {
++			c->refused++;
++			os_atomic_store(&x1e_idle_error, rc, relaxed);
++			if (rc != -3) {         /* anything but "denied right now": the state does not exist here, stop asking */
++				os_atomic_store(&x1e_idle_state, 0, relaxed);
++			}
++			s = 0;
++		}
++	}
++	if (s == 0) {
++		__builtin_arm_wfi();
++	}
++	if (c) {
++		const uint64_t dt = mach_absolute_time() - start;
++		x1e_idle_learn(c, dt);
++		os_atomic_inc(&x1e_idle_count[s], relaxed);
++		os_atomic_add(&x1e_idle_time[s], dt, relaxed);
++	}
++}
++
+ /* bring-up (pc-sample): which of the two idle_disallowed reasons held - 0 idle_enable false, 1 SIGPdisabled */
+ uint64_t virt_idle_disallowed[2];
+ 
+@@ -648,7 +712,7 @@
+ #if HAS_RETENTION_STATE
+ 			arm64_retention_wfi();
+ #else
+-			__builtin_arm_wfi();
++			x1e_idle_wait(cpu_data_ptr);
+ #endif
+ 			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
+ 		}
+--- a/xnu/bsd/dev/arm64/sysctl.c
++++ b/xnu/bsd/dev/arm64/sysctl.c
+@@ -526,6 +526,55 @@
+ 	return 0;
+ }
+ 
++extern uint32_t x1e_idle_state;
++extern int64_t x1e_idle_error;
++extern uint64_t x1e_idle_count[4], x1e_idle_time[4];
++extern int64_t x1e_psci_call(uint64_t function, uint64_t a);
++
++static int
++sysctl_debug_x1e_idle_state SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int val = (int)x1e_idle_state;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	if (val < 0 || val > 3) {
++		return EINVAL;
++	}
++	int features = (int)x1e_psci_call(0x8400000AULL, 0xC4000001ULL);
++	printf("[medion-idle] state %d -> %d (PSCI version %#x, CPU_SUSPEND features %#x)\n", (int)x1e_idle_state, val,
++	    (int)x1e_psci_call(0x84000000ULL, 0), features);
++	if (val && features < 0) {
++		return ENOTSUP;
++	}
++	x1e_idle_error = 0;
++	os_atomic_store(&x1e_idle_state, (uint32_t)val, release);
++	return 0;
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, x1e_idle_state,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_idle_state, "I",
++    "deepest CPU idle state: 0 WFI, 1 core, 2 core and cluster, 3 deeper cluster");
++
++static int
++sysctl_debug_x1e_idle_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[320];
++	int n = snprintf(buf, sizeof(buf), "state=%u error=%lld wfi=%llu/%llums core=%llu/%llums cluster=%llu/%llums deeper=%llu/%llums",
++	    x1e_idle_state, x1e_idle_error, x1e_idle_count[0], x1e_idle_time[0] / 24000, x1e_idle_count[1], x1e_idle_time[1] / 24000,
++	    x1e_idle_count[2], x1e_idle_time[2] / 24000, x1e_idle_count[3], x1e_idle_time[3] / 24000);
++	return SYSCTL_OUT(req, buf, (size_t)n + 1);
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, x1e_idle_stats,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_idle_stats, "A",
++    "CPU idle: entries and total time per state");
++
+ SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_max,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     0, 0, sysctl_debug_x1e_sleep_max, "I",

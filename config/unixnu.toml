@@ -1,0 +1,60 @@
+# UniXNU boot menu for the MEDION 14 S1 Elite. Two things are different on every laptop, see docs/boot-menu.md:
+#   the clock offset (add x1e-rtc-offset=... to the macOS entries) and the optional block that brings this menu back at every start.
+version = 1
+
+[boot]
+timeout = 15
+fallback_timeout = 15
+connect_all = true
+# Windows starts by itself. macOS only when chosen by hand; the built-in keyboard works in this menu.
+default = "windows"
+
+[ui]
+title = "Medion 14 S1"
+theme = "oc-like"
+console = "auto"
+
+[[driver]]
+path = "Drivers/DarwinBoot.efi"
+connect = false
+enabled = true
+
+[[entry]]
+id = "windows"
+title = "Windows"
+type = "efi"
+path = "/EFI/Microsoft/Boot/bootmgfw.efi"
+search = true
+
+[[entry]]
+id = "macos"
+title = "macOS"
+type = "xnu"
+path = "Payloads/kc-x1e.macho"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-wifi-aj=0 x1e-wifi-irq=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-batt=1 x1e-qrtr-probe=1 x1e-backlight=1 x1e-dpu-pcc=0 x1e-dpu-10bit=0 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-gpu-anim-opp=10"
+enabled = true
+
+[[entry]]
+id = "macos-test"
+title = "macOS test (newest changes)"
+type = "xnu"
+path = "Payloads/test/kc-x1e.macho"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-wifi-aj=0 x1e-wifi-irq=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-batt=1 x1e-qrtr-probe=1 x1e-backlight=1 x1e-dpu-pcc=0 x1e-dpu-10bit=0 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-gpu-anim-opp=10"
+enabled = true
+
+# Rescue entries: graphics on the CPU, optional drivers off. macos-gop also keeps the firmware's 1360x779 picture.
+[[entry]]
+id = "macos-safe"
+title = "macOS 27 (safe: CPU graphics, 60 Hz)"
+type = "xnu"
+path = "Payloads/kc-x1e.macho"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-fb-bgra=1 x1e-hid-irq=2 x1e-batt=1 x1e-backlight=1 x1e-cpufreq=3 x1e-wifi-aj=0 x1e-usb-cam=0"
+enabled = true
+
+[[entry]]
+id = "macos-gop"
+title = "macOS 27 (safest: CPU graphics, firmware resolution)"
+type = "xnu"
+path = "Payloads/kc-x1e.macho"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-fb-bgra=1 x1e-hid-irq=2 x1e-batt=1 x1e-backlight=1 x1e-medion-native=0 x1e-cpufreq=3 x1e-usb-cam=0"
+enabled = true

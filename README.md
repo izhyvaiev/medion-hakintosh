@@ -26,7 +26,7 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Clock | ✅ | Read from the hardware clock |
 | YouTube, Telegram, FarPlay | ✅ | Telegram needs a rebuilt graphics driver |
 | Netflix | ⚠️ | In Vivaldi. Not in Safari (error S7706), and there is no plan to change that |
-| Sleep, closing the lid | ❌ | Not tested or set up. Shut down instead |
+| Sleep, closing the lid | ❌ | Not set up. Shut down instead. [What others have achieved](docs/sleep.md) |
 | Fingerprint reader | ❌ | No driver |
 | HDMI, external screens, USB4/Thunderbolt, NPU, AirDrop | ❔ | Not tested on this laptop |
 | macOS updates, Apple Account | ⛔ | Keep updates off: the kernel only fits this exact build. Signing in is not tested |
@@ -39,7 +39,7 @@ This repository is the reference for owners of this laptop: what works, how to i
 4. [After the first start](docs/after-install.md): Wi-Fi, sound, Bluetooth, headphones, webcam
 5. [Troubleshooting](docs/troubleshooting.md): symptoms, causes and fixes
 
-For more depth: [Power saving](docs/power.md) · [What each patch does](docs/patches.md) · [Changing the kernel](docs/development.md) · [What went back to the original projects](docs/upstream.md)
+For more depth: [Power saving](docs/power.md) · [Sleep](docs/sleep.md) · [What each patch does](docs/patches.md) · [Changing the kernel](docs/development.md) · [What went back to the original projects](docs/upstream.md)
 
 You also need a Mac with Apple silicon for a few hours to make the macOS disk image. No ready-made images or kernels are offered here: they contain Apple's files, and every kernel is built for the disk positions of one particular laptop. **Never start a kernel somebody else built.**
 

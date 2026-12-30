@@ -17,6 +17,12 @@ Applied by `scripts/build/apply-patches.sh` to fixed versions: Snapdragon-Hackin
 | 0009 video layers | Netflix turns black when the pointer rests | macOS assumed that the screen hardware can show YUV video. It is now told that it cannot | `x1e-iomfb-yuv=1` |
 | 0010 clocks | 24.7 W during video | Clocks follow the measured load on battery | `debug.x1e_saver=0` |
 | 0011 SSD and Wi-Fi | Links never slept; the log was rewritten every 3 s | ASPM, APST, Wi-Fi power save, log once a minute | `x1e-link-save=0` |
+| 0012 video in the browser | The browser decodes on the processor | macOS allows its sandbox to use this decoder only in a virtual machine. The decoder now lets in the process "Vivaldi Helper" | `x1e-vtpv-browser=0` |
+| 0013 video unit off | The unit stays on after the last video | Off after a pause. By Tinnci, from [#140](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/140) | leave out `x1e-vpu-idle-ms=5000` |
+| 0014 hidden pictures | VP9 and AV1 fall back to the processor after a moment; no 10 bit AV1 | See below | file `/private/var/db/x1e-vtpv-av1-10-disabled` for 10 bit AV1 |
+| 0015 sleeping helper | The decoder helper keeps a processor core busy | It learns the time per picture and sleeps for most of it | |
+| 0016 no copies | The processor copies every decoded picture | The chip writes straight into the app's picture | file `/private/var/db/x1e-vtpv-direct-disabled` |
+| 0017 Bluetooth Low Energy | Other devices cannot find the laptop; Okta Verify says "session expired" | See below. By JohnWJ-co, from [#120](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/120) | `x1e-bt-madv=0` |
 
 ### The webcam, three causes in a row
 
@@ -29,6 +35,29 @@ Applied by `scripts/build/apply-patches.sh` to fixed versions: Snapdragon-Hackin
 The codec sits on two SoundWire buses of its own. Order and values follow Linux' `wcd938x` driver and the device tree. The amplifier is unmuted only after its volume was read back as low, and any failed access resets the chip. The headset microphone stayed silent until the clock dividers of the *voice* block were set as well (`VA macro 0xD0/0xD4/0xD8`), which is easy to miss.
 
 Sound block sizes are selectable, because the original fixed lead of 120 ms makes live playing impossible.
+
+### Video on the chip
+
+The way of a picture: browser → Apple's decoder interface for virtual machines → helper `x1e-vt-encoderd` → video unit. Three things were in the way:
+
+1. **Access** (0012). Only for one process name, not for web pages: those run in "Vivaldi Helper (Renderer)", which does not match. For another browser, change the name in the patch.
+2. **Hidden pictures** (0014). VP9 and AV1 may pack pictures that are never shown together with the visible one. The first hidden one counted as "dropped", and the browser gave up on the hardware.
+3. **Copies** (0016). The chip wrote into its own memory, then the processor copied everything. Now each output slot of the chip is mapped to a surface of the app. A surface that does not fit, or none within 0.4 s, means copying as before. `sysctl debug.x1e_vpu_status` counts both ways: `direct=` and `copied=`.
+
+The other half of "no copies" is the boot argument `x1e-dpu-flip=2`: the screen reads the finished picture directly. That part comes with the main project.
+
+Not solved: our two 4K AV1 test clips give no picture, while 4K AV1 from YouTube works. There is also no video interrupt on this port, so the helper has to look by itself.
+
+### Bluetooth Low Energy
+
+Headphones use classic Bluetooth, so they work even when Low Energy does not. macOS announces itself to other devices with vendor commands (`0xFD48` to `0xFD4E`), and the driver answered "unknown command". To check a kernel:
+
+```bash
+sudo sysctl -b debug.x1e_bt_hci_log | grep -a SHIMMED | grep -ai 'op=0xfd4'      # lines here: refused
+sudo sysctl -n debug.x1e_bt_stats | grep madv                                      # with the patch: counters
+```
+
+The refused filter commands `0xFCE9` ([#40](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/40), AirPods and AirDrop) are a different problem and not fixed.
 
 ## `kernel/`
 

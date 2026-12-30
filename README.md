@@ -14,13 +14,15 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Start from the internal SSD, menu with Windows | ✅ | Windows starts by itself after 15 s; the built-in keyboard works in the menu |
 | Screen 2880x1800, 60 Hz, brightness | ✅ | |
 | Graphics acceleration | ✅ | Native Adreno Metal driver. OpenGL windows need patch 0005 |
-| Wi-Fi, Bluetooth | ✅ | |
+| Wi-Fi | ✅ | |
+| Bluetooth | ✅ | Headphones, and Low Energy: transferring an account with Okta Verify to a phone works. Low Energy mice and keyboards are not tested here |
+| Video decoding on the chip | ✅ | H.264, HEVC, VP9, AV1, also 10 bit, without copying pictures. In Vivaldi, see [after the first start](docs/after-install.md#video) |
 | Speakers, built-in microphones | ✅ | Microphone quality is average |
 | Headphone jack with headset microphone | ✅ | Own driver, separate devices, switches when plugged in. About 10 ms from microphone to ear |
 | Webcam | ✅ | Own fix. The laptop has a hardware switch that hides the camera completely |
 | USB-A, USB-C, USB sticks, mouse | ✅ | |
 | Keyboard, touchpad gestures | ✅ | A firm press is a left click, bottom right or two fingers is a right click |
-| Battery level, power saving | ✅ | Empty desktop 5.9 W, see [power](docs/power.md) |
+| Battery level, power saving | ✅ | Empty desktop 5.9 W, YouTube in 1080p 10.2 W (24.7 W without the patches), see [power](docs/power.md) |
 | Clock | ✅ | Read from the hardware clock |
 | YouTube, Telegram, FarPlay | ✅ | Telegram needs a rebuilt graphics driver |
 | Netflix | ⚠️ | In Vivaldi. Not in Safari (error S7706), and there is no plan to change that |

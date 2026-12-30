@@ -34,4 +34,4 @@ Then run `scripts\windows\menu.ps1 always -Drive M` once. If the menu ever fails
 
 - `search = true` in the Windows entry comes from patch 0002. It finds the Windows boot manager on its own EFI partition. "Exit" would only end on the firmware's screen.
 - Boot arguments may have 1023 characters at most. `tools/check-bootargs-len.py` of the main project counts them.
-- Useful arguments: `x1e-scale=1` real Retina resolution, `x1e-link-save=0` no SSD/Wi-Fi link sleep, `x1e-usb-cam=0` no webcam, `x1e-usb-irq=0` USB polling as before, `x1e-gl=0` no OpenGL windows.
+- Useful arguments: `x1e-scale=1` real Retina resolution, `x1e-link-save=0` no SSD/Wi-Fi link sleep, `x1e-usb-cam=0` no webcam, `x1e-usb-irq=0` USB polling as before, `x1e-gl=0` no OpenGL windows, `x1e-dpu-flip=0` copy pictures to the screen instead of showing them directly, `x1e-bt-madv=0` no Bluetooth Low Energy advertising.

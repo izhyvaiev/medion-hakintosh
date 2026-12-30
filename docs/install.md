@@ -113,6 +113,7 @@ Now tell the kernel where it may write. This is the most important setting of al
 
 ```bash
 bash scripts/build/4-kernel.sh          # tests, build, and a check that your disk values are really in the kernel
+bash scripts/build/6-video.sh           # helper and test clips for video decoding on the chip; needs ffmpeg
 bash scripts/build/5-stage.sh ~/stage
 ```
 
@@ -145,4 +146,4 @@ To let macOS use its whole partition, add `x1e-apfs-grow=1` to the boot argument
 
 ## What has been tested
 
-The patches and `4-kernel.sh`/`5-stage.sh` were run from a clean checkout and gave a complete kernel. `1`, `2` and `3` are cleaned-up versions of the scripts we used, but they were not run again on an empty machine. If one stops, please open an issue with the last lines.
+The patches and `4-kernel.sh`/`5-stage.sh` were run from a clean checkout and gave a complete kernel; `6-video.sh` ran on our build machine. `1`, `2` and `3` are cleaned-up versions of the scripts we used, but they were not run again on an empty machine. If one stops, please open an issue with the last lines.

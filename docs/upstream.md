@@ -16,6 +16,8 @@ Not offered:
 - **Touchpad (0007):** builds on the Acer port, which has no licence. That is the author's to offer.
 - **Old shader names (nativemetal 0001):** NativeMetal already has its own fix.
 - **Protected surfaces (0008, nativemetal 0002), battery clocks (0010), USB waiting (0004), core sleep and clock (kernel):** either only tested on the Medion, or somebody else already has an open pull request for the same thing (#126, #127, #130, #160).
+- **Video unit off (0013) and Bluetooth Low Energy (0017):** not ours. They come from the open pull requests #140 and #120, and work here on macOS 26C62.
+- **Video (0012, 0014 to 0016):** in daily use on the Medion since 29 December 2026, not offered yet.
 - **Best fit (macos-droidvm):** only helps this set of drivers.
 
 When you update to a newer version of these projects, check this list first: a patch that was accepted there must not be applied twice.

@@ -24,6 +24,9 @@
 | Sound plug-in is refused | It must contain **arm64e**, not only arm64 |
 | Headphones crackle | `delay.sh 82`, then 81 |
 | No camera | The hardware switch on the laptop. Then `camera.sh` |
+| Videos make the laptop warm | `video.sh`, then restart the browser. `sysctl debug.x1e_vpu_status`: is `dec=` counting up? |
+| Wrong colours or stripes in videos | `sudo touch /private/var/db/x1e-vtpv-direct-disabled`, restart, and please report it |
+| A phone or another device cannot find the laptop, but headphones work | Bluetooth Low Energy, [patches.md](patches.md#bluetooth-low-energy) |
 | Netflix fails in Safari | Use Vivaldi. Safari needs a device identity of a real Mac, and this project does not fake one |
 | An app crashes with "AIR compile failed" | Build the graphics driver with `patches/nativemetal` |
 | macOS freezes on battery | Add `x1e-link-save=0` and please report your SSD model |

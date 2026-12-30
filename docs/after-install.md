@@ -16,6 +16,7 @@ Add these files from the Mac that made the image to `~/medion`: `X1EAudio.driver
 | 3 | `sudo bash ~/medion/sound.sh` | First, quiet sound test |
 | 4 | `sudo bash ~/medion/sound-bluetooth.sh` | Sound at every start, and Bluetooth |
 | 5 | `sudo bash ~/medion/headphones.sh` | Checks headphones and headset microphone |
+| 6 | `sudo bash ~/medion/video.sh` | Checks the video chip and installs its helper, see below |
 
 Also do this right away:
 
@@ -28,6 +29,15 @@ Also do this right away:
 Headphones and headset microphone appear as devices of their own when you plug them in. For playing music live there are shorter delays:
 
 `sudo bash ~/medion/delay.sh 83` (79 = safest, 83 = shortest, the default at every start). Without a number it measures which level is clean on your laptop. If 83 crackles, use 82.
+
+## Video
+
+Without the helper, every video is decoded by the processor: it works, but it is warm and loud. `video.sh` needs the folder `video` that `scripts/build/6-video.sh` makes. It plays eight test clips, compares every single picture with a software decoder, and installs the helper only if H.264, VP9 and AV1 are right. If writing straight into the app's pictures fails, it tries again with copying. All eight clips were identical here.
+
+- Quit Vivaldi completely afterwards (Command+Q) and open it again.
+- While a video plays, `dec=` in `sysctl debug.x1e_vpu_status` must count up.
+- Only Vivaldi is let in. For another Chromium browser change the name in patch 0012.
+- `sudo bash /Users/Shared/video/video.sh off` goes back to the processor.
 
 ## Webcam
 

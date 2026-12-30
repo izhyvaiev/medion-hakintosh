@@ -4,6 +4,7 @@
 2. `bash tests/run.sh`: all tests with the real headers, under a minute.
 3. `bash scripts/build/4-kernel.sh`: a few minutes.
 4. `bash scripts/build/5-stage.sh ~/stage <folder with the everyday kernel>`: the new kernel becomes "macOS test", the everyday one stays.
+   After a change in `native-video/daemon` run `6-video.sh` first, and `video.sh` in macOS: kernel and helper are separate programs.
 5. In Windows `update.ps1`, restart, choose "macOS test".
 6. When it has proven itself for some time, keep its four files as the new everyday folder. Never throw the previous one away.
 

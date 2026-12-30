@@ -27,7 +27,7 @@ The last row matters: **light sleep alone saves little.** Stopping the processor
 | Lid sensor | GPIO 92, closed = 0 (Linux device tree and ACPI agree) | Yes |
 | GPIO 71, which holds the lid signal on the Yoga | Not mentioned in the Medion device tree | Probably not needed ([#88](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/88)) |
 | Keyboard, touchpad interrupt | GPIO 67, GPIO 3 | Yes |
-| Controller for fans and standby | I2C address 0x76, register 0x23; Windows calls it when standby starts and ends | Same address and register, values to be checked |
+| Controller for fans and standby | I2C address 0x76, register 0x23; Windows writes 1 when standby starts and 0 when it ends | Same address and register; Lenovo expects other values |
 | Screen | LCD with a PWM backlight, supply on GPIO 54 | **No.** The Yoga has an OLED with another power-off order. Do not copy that part |
 | Battery | 51 Wh | Yoga: 71 Wh |
 

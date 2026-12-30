@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Wed, 30 Dec 2026 10:22:58 +0000
+Subject: [PATCH] video: let the browser use the hardware decoder
+
+Chromium's sandbox knows the paravirtualized decoder, but since macOS 26 only allows it inside a virtual machine. The decoder
+now grants access to one process name, "Vivaldi Helper" (GPU, network and utility processes; web pages run in the renderer,
+which does not match). x1e-vtpv-browser=0 turns it off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-video/X1EVideoParavirt.h | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/tools/stage1-kc/native-video/X1EVideoParavirt.h b/tools/stage1-kc/native-video/X1EVideoParavirt.h
+index 310e138..b0e9bcf 100644
+--- a/tools/stage1-kc/native-video/X1EVideoParavirt.h
++++ b/tools/stage1-kc/native-video/X1EVideoParavirt.h
+@@ -1614,6 +1614,12 @@ public:
+     bool start(IOService *provider) override {
+         if (!IOService::start(provider)) return false;
+         setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
++        // Chromium's GPU sandbox names this client, but since macOS 26 only for virtual machines. Grant it to that one helper
++        // (GPU, network and utility processes; web pages run in "... Helper (Renderer)", which does not match).
++        uint32_t browser = 1u;
++        PE_parse_boot_argn("x1e-vtpv-browser", &browser, sizeof(browser));
++        if (browser) setProperty("NativeSandboxGrantProcess", "Vivaldi Helper");
++        IOLog("[medion-video] browser access to the decoder: %s\n", browser ? "Vivaldi" : "off");
+         registerService(kIOServiceSynchronous);
+         IOLog("X1EVideoParavirt: AppleVideoToolboxParavirtualizationDriver published\n");
+         return true;

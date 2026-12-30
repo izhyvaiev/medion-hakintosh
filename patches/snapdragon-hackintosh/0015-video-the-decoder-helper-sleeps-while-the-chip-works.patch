@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Wed, 30 Dec 2026 10:22:58 +0000
+Subject: [PATCH] video: the decoder helper sleeps while the chip works
+
+There is no video interrupt on this port, so the helper asked a thousand times a second and spun inside the kernel. It now
+learns the usual time per picture, sleeps for most of it, and wakes early for new work.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-video/daemon/X1EVtDecoder.h        | 62 ++++++++++++++++---
+ .../native-video/daemon/x1e_vt_encoderd.mm    |  2 +
+ 2 files changed, 57 insertions(+), 7 deletions(-)
+
+diff --git a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+index ee4751e..62a6aa9 100644
+--- a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
++++ b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+@@ -21,6 +21,28 @@ constexpr uint32_t kAsyncReplyCap   = 4u;
+ constexpr uint32_t kMaxDecAuBytes   = 4u * 1024u * 1024u;
+ constexpr int32_t  kVtInvCancelled  = -12911;
+ 
++/* How long to sleep until the chip has the next picture. There is no interrupt on this port, so learn the usual time per
++ * picture, sleep for most of it, then look again in short steps. New work from the client ends the sleep early. */
++struct WaitPlan {
++    uint32_t avgUs = 4000u;   /* usual time per picture */
++    uint64_t busySince = 0u;  /* the chip started on the current picture; 0 = nothing to do */
++    void submitted(uint64_t now) { if (!busySince) busySince = now ? now : 1u; }
++    void finished(uint64_t now, bool more) {
++        if (busySince && now > busySince) {
++            const uint64_t d = now - busySince, c = d < 500u ? 500u : d > 30000u ? 30000u : d;
++            avgUs = uint32_t((uint64_t(avgUs) * 7u + c) / 8u);
++        }
++        busySince = more ? now : 0u;
++    }
++    uint32_t sleepUs(uint64_t now) const {
++        if (!busySince) return 250000u;                       /* idle: only new work matters */
++        const uint64_t gone = now > busySince ? now - busySince : 0u, aim = uint64_t(avgUs) * 7u / 8u;
++        if (gone + 300u < aim) return uint32_t(aim - gone);
++        if (gone > 200000u) return 10000u;                    /* something is stuck, do not burn power */
++        return avgUs / 8u < 500u ? 500u : avgUs / 8u;
++    }
++};
++
+ struct DecStreamConfig {
+     uint32_t codecFourcc = 0; /* 'avc1', 'hvc1', 'vp09', 'av01' */
+     uint32_t width       = 0;
+@@ -1099,18 +1121,32 @@ private:
+         }
+     }
+ 
++    uint64_t workGen = 0; /* counts new work from the client, under mu */
++
++    static uint64_t steadyUs() {
++        return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count());
++    }
++
+     void workerLoop() {
+         bool vpuDrainedForFin = false;
++        WaitPlan plan;
++#ifdef __APPLE__
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); /* precise timers */
++#endif
+         while (true) {
+             uint32_t submitSlot = UINT32_MAX;
+             std::vector<uint8_t> submitAu;
+             uint64_t submitToken = 0;
+             bool needDrainForFin = false;
+             bool haveSubmitted = false;
++            bool submittedNow = false;
++            uint64_t seenGen = 0;
+ 
+             {
+                 std::lock_guard<std::mutex> lk(mu);
+                 if (stopping || faulted) break;
++                seenGen = workGen;
+                 releaseHeldAsyncRepliesLocked();
+ 
+                 /* 查找尚未提交给 VPU 的最老帧 */
+@@ -1144,6 +1180,8 @@ private:
+                         if (f.token == submitToken) { f.submitted = true; break; }
+                     }
+                     ++totalSubmitted;
++                    submittedNow = true;
++                    plan.submitted(steadyUs());
+                     vpuDrainedForFin = false;
+                 } else if (subRc < 0) {
+                     std::lock_guard<std::mutex> lk(mu);
+@@ -1157,24 +1195,30 @@ private:
+                 }
+             }
+ 
+-            /* 轮询 VPU 输出事件（仅 1ms，避免阻塞编码会话） */
++            /* Never wait inside the kernel: it would spin */
+             X1EVtVpuDecPollResp ev{};
+-            const int pr = (vpuSlot != UINT32_MAX) ? bridge.decPoll(vpuSlot, ev, haveSubmitted ? 1u : 0u) : -1;
++            const int pr = (vpuSlot != UINT32_MAX) ? bridge.decPoll(vpuSlot, ev, 0u) : -1;
+             if (pr > 0) {
++                const uint64_t gotAt = steadyUs();
++                bool more = false;
+                 uint32_t dfl = 1u;
+                 bool matched = false;
+                 uint64_t syncReq = 0;
+                 {
+                     std::lock_guard<std::mutex> lk(mu);
++                    const bool hidden = (ev.pic_type & 0x40u) != 0u;
+                     for (const auto &f : frames) {
+-                        if (f.token == ev.token) {
++                        if (f.token == ev.token && !matched) {
+                             dfl = f.dfl;
+                             matched = true;
+                             if (!(f.dfl & 1u) && !f.replied) syncReq = f.dfrmReq;
+-                            break;
++                            more |= hidden && f.visible;
++                        } else if (f.submitted) {
++                            more = true;
+                         }
+                     }
+                 }
++                plan.finished(gotAt, more);
+                 const bool dropped = (ev.flags & X1E_VPU_DEC_POLL_DROPPED) != 0u || ev.raw_idx == 0xFFFFFFFFu;
+                 const bool doNotOutput = (dfl & 2u) != 0u;
+                 if (matched && dropped && ev.status == 0 && (ev.pic_type & 0x40u)) { /* hidden picture */
+@@ -1254,10 +1298,12 @@ private:
+             }
+             if (vpuDrainedForFin) releaseMissingVisible(0u);
+ 
++            if (submittedNow) continue; /* maybe more to hand over */
++
+             std::unique_lock<std::mutex> lk(mu);
+-            if (!stopping && !faulted) {
+-                cv.wait_for(lk, std::chrono::milliseconds((!frames.empty() || haveSubmitted) ? 1 : 5));
+-            }
++            if (finishWanted && frames.empty()) continue;
++            const uint32_t us = frames.empty() ? 250000u : plan.busySince ? plan.sleepUs(steadyUs()) : 1000u;
++            cv.wait_for(lk, std::chrono::microseconds(us), [&] { return stopping || faulted || workGen != seenGen; });
+         }
+ 
+         /* 退出前：先释放 VPU 会话，再对未完成帧发送终态 Demt(-12911, inf=3)，最后才回包 dinv */
+@@ -1489,6 +1535,7 @@ public:
+                 item.replied = true;
+             }
+             frames.push_back(std::move(item));
++            ++workGen;
+             if (canReplyNow) {
+                 sendStatusReply(h.type, h.request, 0, true, 1u);
+             }
+@@ -1507,6 +1554,7 @@ public:
+                 return;
+             }
+             finishWanted = true;
++            ++workGen;
+             finishReq = h.request;
+             cv.notify_all();
+             return;
+diff --git a/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm b/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
+index 6ff1db2..db44464 100644
+--- a/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
++++ b/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
+@@ -34,6 +34,8 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <pthread.h>
++#include <pthread/qos.h>
+ #include <string>
+ #include <thread>
+ #include <vector>

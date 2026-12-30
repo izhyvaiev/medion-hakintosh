@@ -1,0 +1,842 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Wed, 30 Dec 2026 10:22:58 +0000
+Subject: [PATCH] video: the chip writes straight into the app's pictures
+
+The processor copied every decoded picture once more. Now the pages of a free output slot are mapped to the app's surface
+and the chip writes there. It falls back to copying by itself when a surface does not fit or no surface arrives. Both sides
+work with an older counterpart. Counters: direct= and copied= in debug.x1e_vpu_status.
+Off: create /private/var/db/x1e-vtpv-direct-disabled.
+
+The model (one surface per output slot, asked for ahead of decoding) follows the zero-copy path of the UniXNU ports to the
+Xiaomi Pad 8 Pro and OnePlus Pad 2 Pro by Leo Zhang and yzddMr6 (BSD-2-Clause-Patent).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-display/X1EGopDisplay.cpp          |   2 +-
+ .../stage1-kc/native-video/X1EVideoParavirt.h |  85 ++++++--
+ .../native-video/X1EVideoParavirtAbi.h        |   6 +
+ .../stage1-kc/native-video/X1EVpu33Decoder.h  | 194 +++++++++++++++++-
+ tools/stage1-kc/native-video/X1EVpu33Engine.h |   4 +-
+ .../native-video/daemon/X1EVtDecoder.h        | 178 ++++++++++++----
+ .../native-video/daemon/x1e_vt_encoderd.mm    |  28 +++
+ 7 files changed, 433 insertions(+), 64 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index ca91b5d..6bac754 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -4494,7 +4494,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vtpv_armio_compat, CTLTYPE_INT | CTLFLAG
+ static int x1eVpuStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)oidp; (void)arg1; (void)arg2;
+-    char out[320];
++    char out[400];
+     x1e_vpu33::formatStatus(out, sizeof(out));
+     return SYSCTL_OUT(req, out, strlen(out) + 1u);
+ }
+diff --git a/tools/stage1-kc/native-video/X1EVideoParavirt.h b/tools/stage1-kc/native-video/X1EVideoParavirt.h
+index b0e9bcf..fbac906 100644
+--- a/tools/stage1-kc/native-video/X1EVideoParavirt.h
++++ b/tools/stage1-kc/native-video/X1EVideoParavirt.h
+@@ -567,6 +567,10 @@ public:
+         return rc;
+     }
+ 
++    /* Set (under fSurfLock) when a surface is to be handed to the chip instead of being written here */
++    struct ArmReq { int rc; uint32_t rawIdx; };
++    ArmReq *fArm = nullptr;
++
+     IOReturn writeGuestSurfaceViaClient(IOUserClient *uc, bool ownedClient, uint32_t surfaceId,
+                                         uint32_t slotId, uint32_t rawIdx, bool &outConsumed) {
+         uint32_t bytes = x1e_vtpv::kSurfResultBytes;
+@@ -604,7 +608,12 @@ public:
+             if (gotId == surfaceId && base && allocSize && nPlanes >= 2u && nPlanes <= 4u) {
+                 IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(
+                     base, allocSize, kIODirectionInOut, fOwner);
+-                if (mem && mem->prepare() == kIOReturnSuccess) {
++                if (fArm) {
++                    outConsumed = true;
++                    fArm->rc = (off0 < allocSize && off1 > off0)
++                        ? x1e_vpu33::apiDecArm(slotId, mem, off0, allocSize - off0, bpr0, bpr1, off1 - off0, fArm->rawIdx) : -22;
++                    copyRc = fArm->rc == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
++                } else if (mem && mem->prepare() == kIOReturnSuccess) {
+                     IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+                     if (map && map->getLength() >= allocSize) {
+                         uint8_t *dst = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+@@ -682,8 +691,8 @@ public:
+         return copyRc;
+     }
+ 
+-    static IOReturn writeKernelSurfaceFallback(uint32_t surfaceId, uint32_t slotId, uint32_t rawIdx,
+-                                               bool &outConsumed) {
++    IOReturn writeKernelSurfaceFallback(uint32_t surfaceId, uint32_t slotId, uint32_t rawIdx,
++                                        bool &outConsumed) {
+         IOService *root = x1e_vtpv::findIOSurfaceRoot();
+         if (!root) return kIOReturnNotFound;
+         const uint8_t *r = reinterpret_cast<const uint8_t *>(root);
+@@ -721,7 +730,15 @@ public:
+         const uint64_t bpr1      = (nPlanes >= 2u) ? x1e_vtpv::x1eVtSurfPlaneBpr(surf, 1u) : 0u;
+ 
+         IOReturn rc = kIOReturnBadArgument;
+-        if (md && allocSize > 0u && nPlanes >= 2u &&
++        if (fArm) {
++            outConsumed = true;
++            if (md && nPlanes >= 2u && baseOff <= md->getLength() && allocSize <= md->getLength() - baseOff &&
++                off0 < allocSize && off1 > off0) {
++                fArm->rc = x1e_vpu33::apiDecArm(slotId, md, baseOff + off0, allocSize - off0, bpr0, bpr1,
++                                                off1 - off0, fArm->rawIdx);
++                if (fArm->rc == 0) rc = kIOReturnSuccess;
++            }
++        } else if (md && allocSize > 0u && nPlanes >= 2u &&
+             baseOff <= md->getLength() && allocSize <= md->getLength() - baseOff &&
+             md->prepare() == kIOReturnSuccess) {
+             IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere, baseOff, allocSize);
+@@ -782,17 +799,31 @@ public:
+     }
+ 
+     IOReturn writeGuestSurfaceFromRaw(uint32_t surfaceId, uint32_t slotId, uint32_t rawIdx) {
+-        if (surfaceId == 0u) {
+-            const int vrc = x1e_vpu33::apiDecConsumeRaw(
+-                slotId, rawIdx,
+-                [](const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) -> int {
+-                    return 0;
+-                });
+-            return (vrc == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
++        if (surfaceId == 0u)
++            return x1e_vpu33::apiDecReleaseRaw(slotId, rawIdx) == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
++        return withGuestSurface(surfaceId, slotId, rawIdx, nullptr);
++    }
++
++    /* Let the chip write its next picture straight into this surface. X1E_VPU_DEC_ARM_* */
++    uint32_t armGuestSurface(uint32_t surfaceId, uint32_t slotId, uint32_t &rawIdx) {
++        const int ready = x1e_vpu33::apiDecArmReady(slotId);
++        if (ready == -11) return X1E_VPU_DEC_ARM_EARLY;
++        if (ready == -28) return X1E_VPU_DEC_ARM_FULL;
++        if (ready != 0 || surfaceId == 0u) return X1E_VPU_DEC_ARM_REFUSED;
++        ArmReq req{-22, 0u};
++        if (withGuestSurface(surfaceId, slotId, 0u, &req) != kIOReturnSuccess || req.rc != 0) {
++            IOLog("[x1e-vtpv] direct picture output refused, surface %u rc=%d: copying instead\n", surfaceId, req.rc);
++            return X1E_VPU_DEC_ARM_REFUSED;
+         }
++        rawIdx = req.rawIdx;
++        return X1E_VPU_DEC_ARM_OK;
++    }
++
++    IOReturn withGuestSurface(uint32_t surfaceId, uint32_t slotId, uint32_t rawIdx, ArmReq *arm) {
+         if (!fSurfLock) return kIOReturnBadArgument;
+ 
+         IOLockLock(fSurfLock);
++        fArm = arm;
+         if (fClosed || !fOwner) {
+             IOLockUnlock(fSurfLock);
+             return kIOReturnNotOpen;
+@@ -800,6 +831,7 @@ public:
+         if (!fSurfScratch) {
+             fSurfScratch = static_cast<uint8_t *>(IOMalloc(x1e_vtpv::kSurfResultBytes));
+             if (!fSurfScratch) {
++                fArm = nullptr;
+                 IOLockUnlock(fSurfLock);
+                 return kIOReturnNoMemory;
+             }
+@@ -855,6 +887,7 @@ public:
+         if (rc != kIOReturnSuccess && !consumed) {
+             rc = writeKernelSurfaceFallback(surfaceId, slotId, rawIdx, consumed);
+         }
++        fArm = nullptr;
+ 
+         IOLockUnlock(fSurfLock);
+         return rc;
+@@ -1546,8 +1579,21 @@ public:
+                 return kIOReturnSuccess;
+             }
+ 
++        case X1E_VTPV_HOST_SEL_VPU_DEC_DIRECT:
++            if (!a->scalarInput || a->scalarInputCount < 2u) {
++                rc = kIOReturnBadArgument;
++                break;
++            } else {
++                const uint32_t slot = uint32_t(a->scalarInput[0]);
++                const bool on = a->scalarInput[1] != 0u;
++                IOLockUnlock(fLock);
++                return x1e_vpu33::apiDecDirect(slot, on) == 0 ? kIOReturnSuccess : kIOReturnError;
++            }
++
++        case X1E_VTPV_HOST_SEL_VPU_DEC_ARM:
+         case X1E_VTPV_HOST_SEL_VPU_DEC_EMIT:
+-            if (!a->structureInput || a->structureInputSize < sizeof(X1EVtVpuDecEmitReq)) {
++            if (!a->structureInput || a->structureInputSize < sizeof(X1EVtVpuDecEmitReq) ||
++                (selector == X1E_VTPV_HOST_SEL_VPU_DEC_ARM && (!a->scalarOutput || a->scalarOutputCount < 2u))) {
+                 rc = kIOReturnBadArgument;
+                 break;
+             } else {
+@@ -1568,9 +1614,18 @@ public:
+                 if (!guest) return kIOReturnNotFound;
+ 
+                 IOLockLock(fSurfLock);
+-                const IOReturn erc = (!__atomic_load_n(&fClosed, __ATOMIC_ACQUIRE))
+-                    ? guest->writeGuestSurfaceFromRaw(req.surface_id, req.slot_id, req.raw_idx)
+-                    : kIOReturnNotOpen;
++                IOReturn erc = kIOReturnNotOpen;
++                if (!__atomic_load_n(&fClosed, __ATOMIC_ACQUIRE)) {
++                    if (selector == X1E_VTPV_HOST_SEL_VPU_DEC_ARM) {
++                        uint32_t rawIdx = 0u;
++                        a->scalarOutput[0] = guest->armGuestSurface(req.surface_id, req.slot_id, rawIdx);
++                        a->scalarOutput[1] = rawIdx;
++                        a->scalarOutputCount = 2u;
++                        erc = kIOReturnSuccess;
++                    } else {
++                        erc = guest->writeGuestSurfaceFromRaw(req.surface_id, req.slot_id, req.raw_idx);
++                    }
++                }
+                 IOLockUnlock(fSurfLock);
+                 guest->release();
+                 return erc;
+diff --git a/tools/stage1-kc/native-video/X1EVideoParavirtAbi.h b/tools/stage1-kc/native-video/X1EVideoParavirtAbi.h
+index 231ef8b..aa0d122 100644
+--- a/tools/stage1-kc/native-video/X1EVideoParavirtAbi.h
++++ b/tools/stage1-kc/native-video/X1EVideoParavirtAbi.h
+@@ -27,6 +27,12 @@
+ #define X1E_VTPV_HOST_SEL_VPU_DEC_EMIT   11u /* structIn: X1EVtVpuDecEmitReq */
+ #define X1E_VTPV_HOST_SEL_VPU_DEC_DRAIN  12u /* in[2]: slotId, keepAlive (0/1) */
+ #define X1E_VTPV_HOST_SEL_VPU_DEC_CLOSE  13u /* in[1]: slotId */
++#define X1E_VTPV_HOST_SEL_VPU_DEC_ARM    14u /* structIn: X1EVtVpuDecEmitReq (raw_idx unused); out[2]: X1E_VPU_DEC_ARM_*, rawIdx */
++#define X1E_VTPV_HOST_SEL_VPU_DEC_DIRECT 15u /* in[2]: slotId, on (1: before the first picture; 0: any time, back to copying) */
++#define X1E_VPU_DEC_ARM_REFUSED 0u /* this surface or session cannot take pictures directly */
++#define X1E_VPU_DEC_ARM_OK      1u
++#define X1E_VPU_DEC_ARM_EARLY   2u /* the stream's format is not known yet */
++#define X1E_VPU_DEC_ARM_FULL    3u /* no free output slot */
+ 
+ #define X1E_VTPV_MAX_SIDEBAND_SURFACES  5u
+ #define X1E_VTPV_HOST_RX_QUEUE_BYTES    (4u * 1024u * 1024u)
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Decoder.h b/tools/stage1-kc/native-video/X1EVpu33Decoder.h
+index 3100623..b0be8d7 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Decoder.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Decoder.h
+@@ -62,6 +62,7 @@ struct DecFrameEvent {
+ 
+ struct DecBufSlot {
+     DmaBuf   d{};
++    IOMemoryDescriptor *pin = nullptr; /* the app's surface that is mapped here instead of d */
+     uint32_t type = 0, index = 0, port = 0, size = 0;
+     bool     queued = false, pendingRelease = false, inConsumer = false;
+ };
+@@ -73,8 +74,45 @@ struct DecPscInfo {
+              filmGrain = 0, superBlock = 0;
+ };
+ 
++/* ---- direct output: an output slot's chip addresses point at the app's surface instead of our own buffer ---- */
++static bool decMapPages(uint32_t iova, IOMemoryDescriptor *md, uint64_t from, uint32_t bytes)
++{
++    for (uint32_t o = 0u; o < bytes;) {
++        IOByteCount len = 0;
++        const uint64_t pa = static_cast<uint64_t>(md->getPhysicalSegment(from + o, &len, kIOMemoryMapperNone));
++        if (!pa || (pa & 4095ULL) != 0ULL) return false;
++        uint32_t m = 0u;
++        do {
++            if (!smmuMapPage(iova + o, pa + m)) return false;
++            m += 4096u;
++            o += 4096u;
++        } while (static_cast<uint64_t>(m) + 4096u <= len && o < bytes);
++    }
++    return true;
++}
++
++static void decFlushMap(uint32_t iova, uint32_t bytes)
++{
++    const uint32_t a = (iova - X1E_VPU33_IOVA_WIN_BASE) >> 21, z = (iova + bytes - 1u - X1E_VPU33_IOVA_WIN_BASE) >> 21;
++    for (uint32_t i = a; i <= z && i < kMaxL3Tables; ++i)
++        if (gVpu.l3Va[i]) cacheCleanRange(gVpu.l3Va[i], 4096u);
++    smmuTlbiCb();
++}
++
++/* Only when the firmware has given the slot back, or its session is closed. */
++static void decUnpin(DecBufSlot &b)
++{
++    if (!b.pin) return;
++    if (b.d.desc) (void)decMapPages(b.d.iova, b.d.desc, 0u, b.d.bytes);
++    decFlushMap(b.d.iova, b.d.bytes);
++    b.pin->complete(kIODirectionInOut);
++    b.pin->release();
++    b.pin = nullptr;
++}
++
+ struct DecSession {
+     bool       active = false;
++    bool       direct = false; /* free output slots wait for a surface of the app */
+     bool       quarantined = false;
+     bool       bwVoted = false;
+     DecStage   stage = DecStage::Closed;
+@@ -136,7 +174,7 @@ struct DecSession {
+         for (uint32_t i = 0; i < kDecNumBs; ++i) bs[i].d.release();
+         persist.d.release();
+         for (uint32_t i = 0; i < 4u; ++i) { scr0[i].d.release(); scr1[i].d.release(); }
+-        for (uint32_t i = 0; i < kDecMaxN; ++i) { dpb[i].d.release(); raw[i].d.release(); }
++        for (uint32_t i = 0; i < kDecMaxN; ++i) { decUnpin(raw[i]); dpb[i].d.release(); raw[i].d.release(); }
+     }
+ };
+ 
+@@ -265,6 +303,22 @@ static int decQueueBufLocked(DecSession &s, DecBufSlot &b, bool release, uint32_
+     return rc;
+ }
+ 
++static inline bool decSlotFree(const DecBufSlot &b)
++{
++    return !b.queued && !b.inConsumer && !b.pendingRelease;
++}
++
++/* In direct mode only slots that hold a surface go to the chip. */
++static inline bool decMayQueue(const DecSession &s, const DecBufSlot &b)
++{
++    return decSlotFree(b) && (!s.direct || b.pin);
++}
++
++static inline bool decRunning(const DecSession &s)
++{
++    return s.outputStarted && !s.draining && !s.pausedAfterDrain && !s.pscLastPaused && s.stage == DecStage::Streaming;
++}
++
+ static const uint32_t *decPscList(uint32_t codec, uint32_t &count)
+ {
+     static const uint32_t kAvc[] = {
+@@ -505,7 +559,7 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
+         ev.status  = 0;
+         decPushOut(s, ev);
+     }
+-    if (s.outputStarted && !s.draining && !s.pausedAfterDrain && !s.pscLastPaused && s.stage == DecStage::Streaming) {
++    if (decRunning(s) || (s.direct && b->pin && s.draining && !isLast && s.stage == DecStage::Draining)) {
+         (void)decQueueBufLocked(s, *b, false);
+     }
+ }
+@@ -767,7 +821,7 @@ static int decCompleteFirstPscLocked(DecSession &s)
+     if (!rc) rc = decSubscribeLocked(s, X1E_HFI_PORT_RAW, true);
+     if (!rc) rc = decCmd(s.sid, X1E_HFI_CMD_START, X1E_HFI_PORT_RAW, 3u);
+     for (uint32_t i = 0; i < p.n && !rc; ++i) rc = decQueueBufLocked(s, s.dpb[i], false);
+-    for (uint32_t i = 0; i < s.rawCount && !rc; ++i) {
++    for (uint32_t i = 0; i < s.rawCount && !rc && !s.direct; ++i) {
+         cacheInvRange(s.raw[i].d.va, s.raw[i].d.bytes);
+         rc = decQueueBufLocked(s, s.raw[i], false);
+     }
+@@ -830,7 +884,7 @@ static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
+                     s.pscLastPaused = false;
+                     rawResumed = 1u;
+                     for (uint32_t i = 0; i < s.rawCount && !rc; ++i) {
+-                        if (!s.raw[i].queued && !s.raw[i].inConsumer && !s.raw[i].pendingRelease) {
++                        if (decMayQueue(s, s.raw[i])) {
+                             cacheInvRange(s.raw[i].d.va, s.raw[i].d.bytes);
+                             rc = decQueueBufLocked(s, s.raw[i], false);
+                         }
+@@ -1034,7 +1088,7 @@ static int decSubmitAuLocked(uint32_t slot, const uint8_t *au, uint32_t len, uin
+         s.pausedAfterDrain = false;
+         s.stage = DecStage::Streaming;
+         for (uint32_t i = 0; i < s.rawCount; ++i) {
+-            if (!s.raw[i].queued && !s.raw[i].inConsumer && !s.raw[i].pendingRelease) {
++            if (decMayQueue(s, s.raw[i])) {
+                 rrc = decQueueBufLocked(s, s.raw[i], false);
+                 if (rrc != 0) {
+                     decSetFault(s, rrc, "requeue raw after drain");
+@@ -1090,10 +1144,73 @@ static int decFinishRawLocked(uint32_t slot, uint32_t rawIdx)
+     if (rawIdx >= s.rawCount) return -22;
+     DecBufSlot &b = s.raw[rawIdx];
+     b.inConsumer = false;
+-    if (s.outputStarted && !s.draining && !s.pausedAfterDrain && !s.pscLastPaused && s.stage == DecStage::Streaming &&
+-        !b.queued && !b.pendingRelease) {
+-        return decQueueBufLocked(s, b, false);
++    if (b.pin && !b.queued) {
++        decUnpin(b);
++        ++gVpu.decDirect;
+     }
++    if (decRunning(s) && decMayQueue(s, b)) return decQueueBufLocked(s, b, false);
++    return 0;
++}
++
++static int decDirectLocked(uint32_t slot, bool on)
++{
++    if (slot >= kMaxDecSessions || !gDecSess[slot] || !gDecSess[slot]->active) return -22;
++    DecSession &s = *gDecSess[slot];
++    if (on) {
++        if (s.outputStarted) return -16;
++        s.direct = true;
++        return 0;
++    }
++    s.direct = false;
++    int rc = 0;
++    for (uint32_t i = 0; i < s.rawCount && !rc && decRunning(s); ++i)
++        if (decMayQueue(s, s.raw[i])) rc = decQueueBufLocked(s, s.raw[i], false);
++    return rc;
++}
++
++/* 0 = a slot is free, -11 = the output is not set up yet, -28 = all in use, else this session cannot do it */
++static int decArmReadyLocked(uint32_t slot, uint32_t &idx)
++{
++    if (slot >= kMaxDecSessions || !gDecSess[slot] || !gDecSess[slot]->active || !gDecSess[slot]->direct) return -22;
++    DecSession &s = *gDecSess[slot];
++    if (s.stage == DecStage::Faulted) return -5;
++    if (!s.outputStarted) return -11;
++    uint32_t n = 0u;
++    for (uint32_t i = s.rawCount; i-- > 0u;)
++        if (decSlotFree(s.raw[i]) && !s.raw[i].pin) { idx = i; ++n; }
++    return n >= 2u ? 0 : -28; /* one stays free: a drain needs an empty buffer for its end mark */
++}
++
++/* Map a surface (first plane at "from", "avail" bytes from there) into a free output slot and hand it to the chip. */
++static int decArmLocked(uint32_t slot, IOMemoryDescriptor *md, uint64_t from, uint64_t avail, uint64_t stride0,
++                        uint64_t stride1, uint64_t uvAt, uint32_t &outIdx)
++{
++    uint32_t idx = 0u;
++    int rc = decArmReadyLocked(slot, idx);
++    if (rc) return rc;
++    DecSession &s = *gDecSess[slot];
++    DecBufSlot &b = s.raw[idx];
++    const uint64_t need = static_cast<uint64_t>(s.sz1.stride) * (s.sz1.scanline_y + s.sz1.scanline_uv);
++    if (!md || (from & 4095ULL) || s.cropX || s.cropY || stride0 != s.sz1.stride || stride1 != s.sz1.stride ||
++        uvAt != s.sz1.uv_offset || need > avail || need > b.d.bytes || uvAt + stride1 > need) {
++        IOLog("[x1e-vpu33] DEC direct refused: from=%#llx avail=%#llx stride=%llu/%llu uv=%#llx, chip stride=%u uv=%#x need=%#llx crop=%u,%u\n",
++              (unsigned long long)from, (unsigned long long)avail, (unsigned long long)stride0, (unsigned long long)stride1,
++              (unsigned long long)uvAt, s.sz1.stride, s.sz1.uv_offset, (unsigned long long)need, s.cropX, s.cropY);
++        return -22;
++    }
++    if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) return -12;
++    md->retain();
++    b.pin = md; /* decUnpin() undoes everything from here on */
++    if (!decMapPages(b.d.iova, md, from, static_cast<uint32_t>((need + 4095ULL) & ~4095ULL))) {
++        decUnpin(b);
++        return -14;
++    }
++    decFlushMap(b.d.iova, b.d.bytes);
++    if (decRunning(s)) { /* otherwise the resume queues it */
++        rc = decQueueBufLocked(s, b, false);
++        if (rc) { decUnpin(b); return -5; }
++    }
++    outIdx = idx;
+     return 0;
+ }
+ 
+@@ -1107,12 +1224,18 @@ static int decDrainLocked(uint32_t slot, bool keepAlive)
+             decPumpOnceLocked(s, 25u);
+         }
+         if (s.stage == DecStage::Faulted) return s.errCode;
++        if (s.direct) (void)decDirectLocked(slot, false); /* started just now, no surface can come any more */
+     }
+     if (!s.outputStarted) return 0;
+     if (s.pausedAfterDrain) {
+         if (!keepAlive) s.pausedAfterDrain = false;
+         return 0;
+     }
++    if (s.direct) { /* the end mark needs an empty buffer: one of ours */
++        for (uint32_t i = 0; i < s.rawCount; ++i) {
++            if (decSlotFree(s.raw[i]) && !s.raw[i].pin) { (void)decQueueBufLocked(s, s.raw[i], false); break; }
++        }
++    }
+     s.draining = true;
+     s.drainAck = false;
+     s.drainLast = false;
+@@ -1121,8 +1244,14 @@ static int decDrainLocked(uint32_t slot, bool keepAlive)
+     if (rc != 0) return rc;
+ 
+     const uint64_t dl = nowUs() + 3000000ULL;
++    bool helped = !s.direct;
+     while (nowUs() < dl && s.stage != DecStage::Faulted && !(s.drainAck && s.drainLast)) {
+         decPumpOnceLocked(s, 25u);
++        if (!helped && nowUs() + 2700000ULL > dl) { /* 0.3 s: maybe it lacks buffers, give it all of ours */
++            helped = true;
++            for (uint32_t i = 0; i < s.rawCount; ++i)
++                if (decSlotFree(s.raw[i]) && !s.raw[i].pin) (void)decQueueBufLocked(s, s.raw[i], false);
++        }
+     }
+     if (s.stage == DecStage::Faulted) return s.errCode;
+     if (!(s.drainAck && s.drainLast)) {
+@@ -1257,17 +1386,62 @@ static inline int apiDecConsumeRaw(uint32_t slot, uint32_t rawIdx, CopyFn copyFn
+     IOLockLock(gVpu.lock);
+     int rc = -22;
+     if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
+-        rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
++        rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer && !gDecSess[slot]->raw[rawIdx].pin) {
+         DecSession &s = *gDecSess[slot];
+         DecBufSlot &rb = s.raw[rawIdx];
+-        cacheInvRange(rb.d.va, rb.d.bytes);
++        /* No cache flush: the chip writes through the coherent bus (checked bit by bit with every codec). */
+         rc = copyFn(rb.d.va, s.activeW, s.activeH, s.cropX, s.cropY, s.sz1.stride, s.sz1.uv_offset, s.cfg.bitDepth);
++        if (rc == 0) ++gVpu.decCopied;
++        (void)decFinishRawLocked(slot, rawIdx);
++    }
++    IOLockUnlock(gVpu.lock);
++    return rc;
++}
++
++/* The picture is not needed, or it is already in the app's surface: give the slot back. */
++static inline int apiDecReleaseRaw(uint32_t slot, uint32_t rawIdx)
++{
++    initLock();
++    IOLockLock(gVpu.lock);
++    int rc = -22;
++    if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
++        rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
+         (void)decFinishRawLocked(slot, rawIdx);
++        rc = 0;
+     }
+     IOLockUnlock(gVpu.lock);
+     return rc;
+ }
+ 
++static inline int apiDecDirect(uint32_t slot, bool on)
++{
++    initLock();
++    IOLockLock(gVpu.lock);
++    const int rc = decDirectLocked(slot, on);
++    IOLockUnlock(gVpu.lock);
++    return rc;
++}
++
++static inline int apiDecArmReady(uint32_t slot)
++{
++    initLock();
++    IOLockLock(gVpu.lock);
++    uint32_t idx = 0u;
++    const int rc = decArmReadyLocked(slot, idx);
++    IOLockUnlock(gVpu.lock);
++    return rc;
++}
++
++static inline int apiDecArm(uint32_t slot, IOMemoryDescriptor *md, uint64_t from, uint64_t avail, uint64_t stride0,
++                            uint64_t stride1, uint64_t uvAt, uint32_t &outIdx)
++{
++    initLock();
++    IOLockLock(gVpu.lock);
++    const int rc = decArmLocked(slot, md, from, avail, stride0, stride1, uvAt, outIdx);
++    IOLockUnlock(gVpu.lock);
++    return rc;
++}
++
+ static inline int apiDecDrain(uint32_t slot, bool keepAlive)
+ {
+     initLock();
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Engine.h b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+index 3dbb0ae..521754c 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Engine.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+@@ -247,6 +247,7 @@ struct EngineState {
+     uint32_t          idleCollapseCount = 0u;
+     uint32_t          idleCollapseFails = 0u;
+     uint32_t          idleRewakeFails = 0u;
++    uint64_t          decDirect = 0ULL, decCopied = 0ULL; /* pictures written straight to the app / copied */
+     uint8_t           sampleHdr[24] = {};
+     char              fwVersion[96] = {};
+     char              detail[192]   = {};
+@@ -2929,12 +2930,13 @@ static inline void formatStatus(char *buf, size_t cap)
+     const uint64_t f = p->encFrames;
+     const uint32_t avgUs = f ? static_cast<uint32_t>(p->encTotalUs / f) : 0u;
+     snprintf(buf, cap,
+-             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u idleMs=%u idleOff=%u idleFail=%u idleTrip=%u [%s]",
++             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u direct=%llu copied=%llu idleMs=%u idleOff=%u idleFail=%u idleTrip=%u [%s]",
+              p->stage, p->lastErr, p->smmuBank, p->mvs0Mhz, p->ctrlStatus, p->sysErrCode,
+              __atomic_load_n(&p->resetCount, __ATOMIC_RELAXED),
+              p->fwVersion[0] ? p->fwVersion : "-",
+              (unsigned long long)f, avgUs, p->lastEncUs, p->lastEncSz,
+              p->selfTestOk, (unsigned long long)p->decFrames, p->decSelfTestOk,
++             (unsigned long long)p->decDirect, (unsigned long long)p->decCopied,
+              p->idleTimeoutMs, p->idleCollapseCount, p->idleCollapseFails,
+              p->idleTripped ? 1u : 0u,
+              p->detail);
+diff --git a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+index 62a6aa9..3c1e5b4 100644
+--- a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
++++ b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+@@ -945,6 +945,8 @@ struct IDecBridge {
+     virtual int  decSubmit(uint32_t slot, const uint8_t *au, uint32_t len, uint64_t token) = 0;
+     virtual int  decPoll(uint32_t slot, X1EVtVpuDecPollResp &resp, uint32_t timeoutMs) = 0;
+     virtual bool decEmit(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t rawIdx) = 0;
++    virtual bool decDirect(uint32_t slot, bool on) = 0;
++    virtual uint32_t decArm(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t &rawIdx) = 0; /* X1E_VPU_DEC_ARM_* */
+     virtual bool decDrain(uint32_t slot, bool keepAlive) = 0;
+     virtual void decClose(uint32_t slot) = 0;
+ };
+@@ -988,6 +990,7 @@ private:
+         bool     emitted = false;
+         bool     acked = false;
+         bool     visible = false;    /* holds a picture to show */
++        bool     asked = false;      /* a surface was asked for with this frame */
+         bool     hiddenSeen = false; /* a hidden picture of it came out, the visible one is still to come */
+         std::vector<uint8_t> annexB;
+     };
+@@ -1121,6 +1124,97 @@ private:
+         }
+     }
+ 
++    /* ---- direct output (worker thread only) ----
++     * The chip writes into the client's surfaces. Each frame that shows a picture asks the client for one surface before it
++     * is decoded; the surface goes to a free output slot. Surfaces belong to slots, not to frames: whatever picture comes
++     * out of a slot is answered with that slot's surface. If anything does not fit, the session goes back to copying. */
++    struct Surf { uint32_t id = 0; uint8_t uuid[16]{}; };
++    bool direct = false;
++    bool formatKnown = false;            /* the chip has set up its output slots */
++    std::deque<Surf> held;               /* surfaces waiting for a slot */
++    std::map<uint32_t, Surf> armed;      /* output slot -> surface */
++    uint64_t lastProgressUs = 0;
++
++    /* Dpba: the layout the chip writes, so that CoreVideo makes surfaces it can use */
++    static void directLayout(uint32_t w, uint32_t h, uint32_t codedW, uint32_t codedH, uint32_t depth,
++                             uint32_t &strideAlign, uint32_t &bytes, uint32_t &extBottom, uint32_t &extRight) {
++        const uint32_t px = depth == 10u ? 2u : 1u;
++        strideAlign = 128u * px;
++        const uint32_t cw = std::max(w, codedW), ch = std::max(h, codedH);
++        auto stride = [&](uint32_t v) { return (v * px + strideAlign - 1u) & ~(strideAlign - 1u); };
++        const uint32_t lines = (ch + 31u) & ~31u;
++        bytes = (stride(cw) * (lines + lines / 2u) + 4095u) & ~4095u;
++        extBottom = lines - h;
++        extRight = stride(cw) > stride(w) ? cw - w : 0u;
++    }
++
++    int32_t askSurface(uint64_t token, Surf &out) { /* 0 or an error for the client */
++        uint64_t req = 0;
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            req = nextHostReq++;
++            waitReply = WaitGuestReply{};
++            waitReply.waiting = true;
++            waitReply.type = cc("Dbuf");
++            waitReply.reqId = req;
++        }
++        WireBuilder w(cc("Dbuf"), kFlagHostReq, uuid, req);
++        w.s64(cc(",frm"), int64_t(token));
++        if (!bridge.sendToGuest(clientId, w.buf.data(), uint32_t(w.buf.size()))) return -12912;
++        int32_t err = 0;
++        const bool got = waitForGuestReply(cc("Dbuf"), req, 1500u, err, out.id, out.uuid);
++        if (got && err == 0 && out.id != 0u) return 0;
++        logSessionErr("Dbuf failed got=%d dbErr=%d sid=%u", got ? 1 : 0, err, out.id);
++        return err ? err : -12912;
++    }
++
++    void directOff(const char *why) {
++        if (!direct) return;
++        direct = false;
++        logSessionErr("cid=%u copies pictures from now on: %s", clientId, why);
++        bridge.decDirect(vpuSlot, false);
++    }
++
++    void armHeld() { /* waiting surfaces to free slots */
++        while (direct && !held.empty()) {
++            uint32_t raw = 0;
++            const uint32_t r = bridge.decArm(clientId, held.front().id, vpuSlot, raw);
++            if (r == X1E_VPU_DEC_ARM_EARLY) return;
++            formatKnown = true;
++            if (r == X1E_VPU_DEC_ARM_FULL) return;
++            if (r != X1E_VPU_DEC_ARM_OK) { directOff("surface refused"); return; }
++            armed[raw] = held.front();
++            held.pop_front();
++            lastProgressUs = steadyUs();
++        }
++    }
++
++    /* May this frame go to the chip now? Makes sure there is a surface for its picture. */
++    bool readyToSubmit(uint64_t token) {
++        size_t want = 0;
++        bool ask = false;
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            for (auto &f : frames) {
++                if (f.token == token) {
++                    /* a frame without a picture to show still needs an empty buffer at the chip */
++                    if (!f.visible && want) --want;
++                    ask = !f.asked && armed.size() + held.size() < want + 1u;
++                    f.asked = f.asked || ask;
++                    break;
++                }
++                if (f.submitted && !f.emitted && f.visible) ++want;
++            }
++        }
++        if (ask) {
++            Surf s;
++            if (askSurface(token, s) != 0) { directOff("no surface"); return true; }
++            held.push_back(s);
++        }
++        armHeld();
++        return !direct || !formatKnown || armed.size() > want;
++    }
++
+     uint64_t workGen = 0; /* counts new work from the client, under mu */
+ 
+     static uint64_t steadyUs() {
+@@ -1172,6 +1266,15 @@ private:
+                 }
+             }
+ 
++            bool blocked = false;
++            if (direct && submitSlot != UINT32_MAX) {
++                blocked = !readyToSubmit(submitToken);
++            } else if (direct && !held.empty()) {
++                armHeld();
++                if (needDrainForFin && direct && !held.empty()) blocked = true; /* the chip still lacks buffers */
++            }
++            if (blocked) { submitSlot = UINT32_MAX; needDrainForFin = false; }
++
+             if (submitSlot != UINT32_MAX && !submitAu.empty()) {
+                 const int subRc = bridge.decSubmit(submitSlot, submitAu.data(), uint32_t(submitAu.size()), submitToken);
+                 if (subRc > 0) {
+@@ -1182,6 +1285,7 @@ private:
+                     ++totalSubmitted;
+                     submittedNow = true;
+                     plan.submitted(steadyUs());
++                    lastProgressUs = steadyUs();
+                     vpuDrainedForFin = false;
+                 } else if (subRc < 0) {
+                     std::lock_guard<std::mutex> lk(mu);
+@@ -1230,48 +1334,39 @@ private:
+                     if (wait) continue;
+                 }
+                 if (matched) releaseMissingVisible(ev.token);
++                lastProgressUs = gotAt;
++                Surf target;
++                bool inPlace = false; /* the picture is already in the client's surface */
++                if (const auto it = armed.find(ev.raw_idx); it != armed.end()) {
++                    target = it->second;
++                    armed.erase(it);
++                    inPlace = true;
++                }
+                 if (!matched || ev.status != 0 || dropped || doNotOutput) {
+                     if (ev.raw_idx != 0xFFFFFFFFu) {
+                         bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
+                     }
++                    if (inPlace) held.push_front(target); /* unused, for a later picture */
+                     if (matched) {
+                         sendDemtAndWaitAck(ev.token, dfl, ev.status ? ev.status : 0, false, nullptr);
+                     }
+                 } else {
+-                    uint64_t dbufReq = 0;
+-                    {
+-                        std::lock_guard<std::mutex> lk(mu);
+-                        dbufReq = nextHostReq++;
+-                        waitReply = WaitGuestReply{};
+-                        waitReply.waiting = true;
+-                        waitReply.type = cc("Dbuf");
+-                        waitReply.reqId = dbufReq;
++                    int32_t emitErr = 0;
++                    if (!inPlace && !held.empty()) {
++                        target = held.front();
++                        held.pop_front();
++                    } else if (!inPlace) {
++                        emitErr = askSurface(ev.token, target);
+                     }
+-                    WireBuilder wb(cc("Dbuf"), kFlagHostReq, uuid, dbufReq);
+-                    wb.s64(cc(",frm"), int64_t(ev.token));
+-                    bool emittedOk = false;
+-                    int32_t emitErr = -12912;
+-                    uint8_t dstUuid[16]{};
+-                    if (bridge.sendToGuest(clientId, wb.buf.data(), uint32_t(wb.buf.size()))) {
+-                        int32_t dbErr = 0;
+-                        uint32_t sid = 0;
+-                        const bool gotDbuf = waitForGuestReply(cc("Dbuf"), dbufReq, 1500u, dbErr, sid, dstUuid);
+-                        if (gotDbuf && dbErr == 0 && sid != 0u) {
+-                            emittedOk = bridge.decEmit(clientId, sid, vpuSlot, ev.raw_idx);
+-                            if (!emittedOk) {
+-                                logSessionErr("decEmit failed cid=%u sid=%u slot=%u raw=%u (%ux%u str=%u uvOff=%u)",
+-                                              clientId, sid, vpuSlot, ev.raw_idx, ev.width, ev.height, ev.stride, ev.uv_offset);
+-                            }
+-                            emitErr = emittedOk ? 0 : -12912;
+-                        } else {
+-                            logSessionErr("Dbuf failed got=%d dbErr=%d sid=%u", gotDbuf ? 1 : 0, dbErr, sid);
+-                            bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
+-                            emitErr = dbErr ? dbErr : -12912;
+-                        }
+-                    } else {
+-                        bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
++                    /* surface 0 only gives the chip's slot back */
++                    const bool given = bridge.decEmit(clientId, inPlace || emitErr ? 0u : target.id, vpuSlot, ev.raw_idx);
++                    if (!emitErr && !given) {
++                        logSessionErr("decEmit failed cid=%u sid=%u slot=%u raw=%u direct=%d (%ux%u str=%u uvOff=%u)",
++                                      clientId, target.id, vpuSlot, ev.raw_idx, inPlace ? 1 : 0, ev.width, ev.height,
++                                      ev.stride, ev.uv_offset);
++                        emitErr = -12912;
+                     }
+-                    sendDemtAndWaitAck(ev.token, dfl, emitErr, emittedOk, dstUuid);
++                    sendDemtAndWaitAck(ev.token, dfl, emitErr, emitErr == 0, target.uuid);
+                 }
+ 
+                 {
+@@ -1298,6 +1393,9 @@ private:
+             }
+             if (vpuDrainedForFin) releaseMissingVisible(0u);
+ 
++            if (!haveSubmitted && !submittedNow && !blocked) lastProgressUs = steadyUs();
++            else if (direct && steadyUs() - lastProgressUs > 400000u) directOff("no picture for 0.4 s");
++
+             if (submittedNow) continue; /* maybe more to hand over */
+ 
+             std::unique_lock<std::mutex> lk(mu);
+@@ -1417,19 +1515,25 @@ public:
+                 std::lock_guard<std::mutex> lk(mu);
+                 cfg = std::move(parsed);
+                 vpuSlot = slot;
++                lastProgressUs = steadyUs();
++                direct = access("/private/var/db/x1e-vtpv-direct-disabled", F_OK) != 0 && bridge.decDirect(slot, true);
+                 started = true;
+                 workerRunning = true;
+                 workerThread = std::thread(&DecoderSession::workerLoop, this);
+             }
+ 
+-            NSDictionary *pba = @{
++            uint32_t strideAlign = 0, bytes = 0, extBottom = 0, extRight = 0;
++            directLayout(cfg.width, cfg.height, cfg.codedW, cfg.codedH, cfg.bitDepth, strideAlign, bytes, extBottom, extRight);
++            NSMutableDictionary *pba = [@{
+                 @"Width" : @(cfg.width),
+                 @"Height" : @(cfg.height),
+                 @"PixelFormatType" : @[@(cfg.pixelFormatFourcc())],
+-                @"BytesPerRowAlignment" : @(64),
+-                @"PlaneAlignment" : @(256),
+-                @"IOSurfaceProperties" : @{},
+-            };
++                @"BytesPerRowAlignment" : @(strideAlign),
++                @"PlaneAlignment" : @(4096),
++                @"IOSurfaceProperties" : @{ @"IOSurfaceAllocSize" : @(bytes) },
++            } mutableCopy];
++            if (extBottom) pba[@"ExtendedPixelsBottom"] = @(extBottom);
++            if (extRight) pba[@"ExtendedPixelsRight"] = @(extRight);
+             WireBuilder wp(cc("Dpba"), 0, uuid, 0);
+             wp.plist(cc(",pba"), pba);
+             bridge.sendToGuest(clientId, wp.buf.data(), uint32_t(wp.buf.size()));
+diff --git a/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm b/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
+index db44464..848b0b2 100644
+--- a/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
++++ b/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
+@@ -668,6 +668,28 @@ public:
+         return kr == KERN_SUCCESS;
+     }
+ 
++    bool vpuDecDirect(uint32_t slot, bool on) { /* fails on kernels without direct output: pictures are copied then */
++        if (!conn) return false;
++        uint64_t in[2] = {slot, on ? 1ULL : 0ULL};
++        return IOConnectCallMethod(conn, X1E_VTPV_HOST_SEL_VPU_DEC_DIRECT, in, 2, nullptr, 0,
++                                   nullptr, nullptr, nullptr, nullptr) == KERN_SUCCESS;
++    }
++
++    uint32_t vpuDecArm(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t &rawIdx) {
++        if (!conn) return X1E_VPU_DEC_ARM_REFUSED;
++        X1EVtVpuDecEmitReq req{};
++        req.client_id  = clientId;
++        req.surface_id = surfaceId;
++        req.slot_id    = slot;
++        uint64_t out[2] = {};
++        uint32_t outCnt = 2;
++        if (IOConnectCallMethod(conn, X1E_VTPV_HOST_SEL_VPU_DEC_ARM, nullptr, 0, &req, sizeof(req),
++                                out, &outCnt, nullptr, nullptr) != KERN_SUCCESS || outCnt < 2)
++            return X1E_VPU_DEC_ARM_REFUSED;
++        rawIdx = uint32_t(out[1]);
++        return uint32_t(out[0]);
++    }
++
+     bool vpuDecDrain(uint32_t slot, bool keepAlive) {
+         if (!conn) return false;
+         uint64_t in[2] = {slot, keepAlive ? 1ULL : 0ULL};
+@@ -932,6 +954,12 @@ struct DecBridgeImpl final : x1e_vt_dec::IDecBridge {
+     bool decEmit(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t rawIdx) override {
+         return gBridge.vpuDecEmit(clientId, surfaceId, slot, rawIdx);
+     }
++    bool decDirect(uint32_t slot, bool on) override {
++        return gBridge.vpuDecDirect(slot, on);
++    }
++    uint32_t decArm(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t &rawIdx) override {
++        return gBridge.vpuDecArm(clientId, surfaceId, slot, rawIdx);
++    }
+     bool decDrain(uint32_t slot, bool keepAlive) override {
+         return gBridge.vpuDecDrain(slot, keepAlive);
+     }

@@ -10,6 +10,10 @@ Built on the work of others. None of their code is copied here except the lines 
   UniXNU project (UniXNU, DarwinBoot, NativeMetal, Ath12kWifi, ArmDTPlatform, Adreno740) and Droid-VM/macOS-DroidVM
   AFK-surf/xnulinux                           macOS disk image and CPU graphics
 patches/snapdragon-hackintosh/0005 contains an adaptation of UniXNU/Adreno740 (MIT, Copyright (c) 2026 NativeAdreno contributors).
+patches/snapdragon-hackintosh/0013 is the video part of sqlsec/Snapdragon-Hackintosh pull request #140 by Tinnci (MIT).
+patches/snapdragon-hackintosh/0017 is the Bluetooth part of pull request #120 by JohnWJ-co (MIT).
+patches/snapdragon-hackintosh/0016 follows the design of the zero-copy video path by Leo Zhang and yzddMr6 in the UniXNU ports to
+the Xiaomi Pad 8 Pro and OnePlus Pad 2 Pro (BSD-2-Clause-Patent).
 patches/kernel/0001 changes files of Apple's open source XNU (APSL 2.0). patches/ath12kwifi changes Ath12kWifi / Linux ath12k sources.
 
 Register sequences and values were taken as facts from public Linux sources and device trees. No Linux code was copied.

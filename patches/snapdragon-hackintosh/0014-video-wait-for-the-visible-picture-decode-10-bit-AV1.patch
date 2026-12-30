@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Wed, 30 Dec 2026 10:22:58 +0000
+Subject: [PATCH] video: wait for the visible picture, decode 10 bit AV1
+
+A VP9 superframe or an AV1 temporal unit may hold hidden pictures before the visible one. The first hidden one was reported
+as a dropped frame, so the browser gave up on hardware decoding after a moment. 10 bit AV1 was refused although the chip
+can do it. The test player compares every picture with checksums of a software decoder.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../stage1-kc/native-video/X1EVpu33Decoder.h  | 10 +-
+ tools/stage1-kc/native-video/X1EVpu33Hfi.c    |  3 +-
+ .../native-video/daemon/X1EVtDecoder.h        | 99 ++++++++++++++++++-
+ .../native-video/daemon/vt_dec_e2e.mm         | 29 +++++-
+ .../native-video/test_vpu33_hfi_host.c        |  5 +
+ 5 files changed, 135 insertions(+), 11 deletions(-)
+
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Decoder.h b/tools/stage1-kc/native-video/X1EVpu33Decoder.h
+index e274855..3100623 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Decoder.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Decoder.h
+@@ -490,6 +490,7 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
+ 
+     /* 无像素输出：若是带 token 的 NOSHOW / 损坏丢帧，通知上层退还 token；立刻把 RAW 槽归还固件 */
+     if (v.timestamp != 0ULL && !(isLast && v.data_size == 0u && !noShow && !s.curFrameError)) {
++        if (!noShow) /* hidden pictures are normal in VP9 and AV1 */
+         IOLog("[x1e-vpu33] DEC drop sid=%#x tok=%llu sz=%u flags=%#x pic=%#x fErr=%u info=%#x\n",
+               s.sid, (unsigned long long)v.timestamp, v.data_size, v.flags,
+               s.curPicType, s.curFrameError ? 1u : 0u, s.curInfoType);
+@@ -728,6 +729,10 @@ static int decCompleteFirstPscLocked(DecSession &s)
+         const uint32_t metaYh   = (((ph + 7u) / 8u) + 15u) & ~15u;
+         const uint32_t metaUvw  = ((((pw / 2u) + 15u) / 16u) + 63u) & ~63u;
+         const uint32_t metaUvh  = ((((ph / 2u) + 7u) / 8u) + 15u) & ~15u;
++        const uint32_t s10  = (pw * 4u / 3u + 255u) & ~255u, y10 = (ph + 15u) & ~15u, uv10 = ((ph + 1u) / 2u + 15u) & ~15u;
++        const uint32_t m10y = ((((pw + 47u) / 48u) + 63u) & ~63u) << 16 | (((ph + 3u) / 4u + 15u) & ~15u);
++        const uint32_t m10u = ((((pw + 1u) / 2u + 23u) / 24u + 63u) & ~63u) << 16 | ((((ph + 1u) / 2u + 3u) / 4u + 15u) & ~15u);
++        const uint32_t ubwc10[4] = { s10 << 16 | y10, s10 << 16 | uv10, m10y, m10u }; /* QC10C, as in Linux qcom iris */
+         const uint32_t ubwc[4] = {
+             (s.sz1.stride << 16) | s.sz1.scanline_y,
+             (s.sz1.stride << 16) | uvScan32,
+@@ -735,7 +740,7 @@ static int decCompleteFirstPscLocked(DecSession &s)
+             (metaUvw << 16) | metaUvh,
+         };
+         rc = decTx(s.sid, X1E_HFI_PROP_UBWC_STRIDE_SCANLINE, X1E_HFI_HOST_FLAG_NONE,
+-                   X1E_HFI_PORT_RAW, X1E_HFI_PAYLOAD_U32_ARRAY, ubwc, 4u);
++                   X1E_HFI_PORT_RAW, X1E_HFI_PAYLOAD_U32_ARRAY, s.cfg.bitDepth == 10u ? ubwc10 : ubwc, 4u);
+     }
+     for (uint32_t i = 0; i < scCnt && !rc; ++i) rc = decQueueBufLocked(s, s.scr0[i], true);
+     if (decUsesComv(s.cfg.codec) && !rc)
+@@ -894,7 +899,8 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
+ {
+     const bool validDepth =
+         (cfg.bitDepth == 8u) ||
+-        ((cfg.codec == X1E_HFI_CODEC_DEC_HEVC || cfg.codec == X1E_HFI_CODEC_DEC_VP9) && cfg.bitDepth == 10u);
++        ((cfg.codec == X1E_HFI_CODEC_DEC_HEVC || cfg.codec == X1E_HFI_CODEC_DEC_VP9 ||
++          cfg.codec == X1E_HFI_CODEC_DEC_AV1) && cfg.bitDepth == 10u);
+     if (cfg.activeW < 16u || cfg.activeH < 16u || cfg.codedW > 4096u || cfg.codedH > 2304u ||
+         cfg.activeW > cfg.codedW || cfg.activeH > cfg.codedH || !validDepth) {
+         return -22;
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Hfi.c b/tools/stage1-kc/native-video/X1EVpu33Hfi.c
+index 062c494..c05c01b 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Hfi.c
++++ b/tools/stage1-kc/native-video/X1EVpu33Hfi.c
+@@ -606,8 +606,7 @@ bool x1e_hfi_calc_dec_buf_sizes(uint32_t codec, uint32_t width, uint32_t height,
+     if (!avc && !hevc && !vp9 && !av1) return false;
+     if (width < 16u || height < 16u || width > 8192u || height > 8192u) return false;
+     if (avc && bit_depth != 8u) return false;
+-    if ((hevc || vp9) && bit_depth != 8u && bit_depth != 10u) return false;
+-    if (av1 && bit_depth != 8u) return false;
++    if ((hevc || vp9 || av1) && bit_depth != 8u && bit_depth != 10u) return false;
+ 
+     const uint64_t defN = av1 ? 11u : vp9 ? 9u : 4u;
+     const uint64_t N = min_out ? min_out : defN;
+diff --git a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+index 9c4a49e..ee4751e 100644
+--- a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
++++ b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+@@ -514,14 +514,15 @@ static inline bool parseAv1CConfig(const uint8_t *p, uint32_t n, DecStreamConfig
+     const uint32_t subsX  = (p[2] >> 3) & 1u;
+     const uint32_t subsY  = (p[2] >> 2) & 1u;
+     if (p[3] & 0xE0u) return fail("av1c_rsv");
+-    if (prof != 0u || high != 0u || twelve != 0u || mono != 0u || !subsX || !subsY || tier != 0u || level > 17u)
++    if (high && access("/private/var/db/x1e-vtpv-av1-10-disabled", F_OK) == 0) return fail("av1c_10bit_off");
++    if (prof != 0u || twelve != 0u || mono != 0u || !subsX || !subsY || tier != 0u || level > 17u)
+         return fail("av1c_prof_lvl");
+     if (cfg.width < 16u || cfg.height < 16u || cfg.width > 4096u || cfg.height > 2176u)
+         return fail("av1c_dims");
+ 
+     cfg.codedW     = (cfg.width + 15u) & ~15u;
+     cfg.codedH     = (cfg.height + 15u) & ~15u;
+-    cfg.bitDepth   = 8u;
++    cfg.bitDepth   = high ? 10u : 8u;
+     cfg.hfiCodec   = 4u;
+     cfg.hfiProfile = 0u;
+     cfg.hfiLevel   = level;
+@@ -865,6 +866,53 @@ static inline bool normalizeAuToAnnexB(const uint8_t *src, uint32_t len, const D
+     return out.size() <= kMaxDecAuBytes;
+ }
+ 
++/* A VP9 superframe or an AV1 temporal unit may hold hidden pictures before the visible one. The firmware reports every
++ * picture with the same token, so a hidden one is no "dropped frame" as long as a visible one is still to come. */
++static inline bool auHasVisiblePicture(const uint8_t *p, uint32_t n, const DecStreamConfig &cfg) {
++    if (!p || !n) return false;
++    if (cfg.hfiCodec == 3u) { /* validated by validateVp9Au */
++        const auto shown = [](uint8_t b) { return (b & 0x08u) != 0u || (b & 0x02u) != 0u; };
++        const unsigned marker = p[n - 1u];
++        if ((marker & 0xE0u) != 0xC0u) return shown(p[0]);
++        const unsigned count = (marker & 7u) + 1u, mag = ((marker >> 3) & 3u) + 1u, idxBytes = 2u + count * mag;
++        if (n <= idxBytes || p[n - idxBytes] != marker) return shown(p[0]);
++        const uint8_t *idx = p + n - idxBytes + 1u;
++        uint32_t at = 0u;
++        for (unsigned i = 0u; i < count; ++i) {
++            uint32_t bytes = 0u;
++            for (unsigned j = 0u; j < mag; ++j) bytes |= uint32_t(*idx++) << (8u * j);
++            if (at >= n - idxBytes || bytes > n - idxBytes - at) return false;
++            if (bytes && shown(p[at])) return true;
++            at += bytes;
++        }
++        return false;
++    }
++    if (cfg.hfiCodec == 4u) { /* validated by validateAv1Tu */
++        uint32_t at = 0u;
++        while (at < n) {
++            const uint32_t b0 = p[at], type = (b0 >> 3) & 15u;
++            uint32_t hdr = (b0 & 0x04u) ? 2u : 1u;
++            uint64_t size = 0u;
++            if (b0 & 0x02u) {
++                for (uint32_t i = 0u; i < 8u; ++i) {
++                    if (at + hdr >= n) return false;
++                    const uint32_t b = p[at + hdr++];
++                    size |= uint64_t(b & 0x7Fu) << (7u * i);
++                    if (!(b & 0x80u)) break;
++                }
++            } else {
++                size = n - at > hdr ? n - at - hdr : 0u;
++            }
++            if (at + hdr > n || size > n - at - hdr) return false;
++            const uint8_t *body = p + at + hdr;
++            if (type == 1u && size && (body[0] & 0x08u)) return true;            /* reduced still picture: always shown */
++            if ((type == 3u || type == 6u) && size && (body[0] & 0x90u)) return true; /* show_existing_frame or show_frame */
++            at += hdr + uint32_t(size);
++        }
++    }
++    return false;
++}
++
+ /* =========================================================================
+  * Decode Bridge Interface (implemented cleanly on HostBridge)
+  * ========================================================================= */
+@@ -917,6 +965,8 @@ private:
+         bool     submitted = false;
+         bool     emitted = false;
+         bool     acked = false;
++        bool     visible = false;    /* holds a picture to show */
++        bool     hiddenSeen = false; /* a hidden picture of it came out, the visible one is still to come */
+         std::vector<uint8_t> annexB;
+     };
+     std::deque<AuItem> frames;
+@@ -1015,6 +1065,40 @@ private:
+         (void)waitForGuestReply(cc("Demt"), reqId, 1500u, ackErr, dummySid, nullptr);
+     }
+ 
++    /* Output is in decode order: when a later frame came out (or the unit is drained), a visible picture that is still
++     * missing will never come. Report those frames as dropped so that nobody waits for them. before = 0: all of them */
++    void releaseMissingVisible(uint64_t before) {
++        while (true) {
++            AuItem item;
++            {
++                std::lock_guard<std::mutex> lk(mu);
++                auto it = frames.begin();
++                for (; it != frames.end(); ++it) {
++                    if (before && it->token == before) return;
++                    if (it->submitted && !it->emitted && it->hiddenSeen) break;
++                }
++                if (it == frames.end()) return;
++                if (before) { /* only frames older than "before" */
++                    bool found = false;
++                    for (auto j = it; j != frames.end(); ++j) if (j->token == before) { found = true; break; }
++                    if (!found) return;
++                }
++                it->hiddenSeen = false;
++                item.token = it->token; item.dfl = it->dfl; item.dfrmReq = it->dfrmReq; item.replied = it->replied;
++            }
++            logSessionErr("visible picture missing cid=%u token=%llu", clientId, (unsigned long long)item.token);
++            sendDemtAndWaitAck(item.token, item.dfl, 0, false, nullptr);
++            std::lock_guard<std::mutex> lk(mu);
++            for (auto it = frames.begin(); it != frames.end(); ++it) {
++                if (it->token != item.token) continue;
++                if (!(it->dfl & 1u) && !it->replied) sendStatusReply(cc("dfrm"), it->dfrmReq, 0, true, 0u);
++                frames.erase(it);
++                break;
++            }
++            releaseHeldAsyncRepliesLocked();
++        }
++    }
++
+     void workerLoop() {
+         bool vpuDrainedForFin = false;
+         while (true) {
+@@ -1093,6 +1177,15 @@ private:
+                 }
+                 const bool dropped = (ev.flags & X1E_VPU_DEC_POLL_DROPPED) != 0u || ev.raw_idx == 0xFFFFFFFFu;
+                 const bool doNotOutput = (dfl & 2u) != 0u;
++                if (matched && dropped && ev.status == 0 && (ev.pic_type & 0x40u)) { /* hidden picture */
++                    std::lock_guard<std::mutex> lk(mu);
++                    bool wait = false;
++                    for (auto &f : frames) {
++                        if (f.token == ev.token && f.visible) { f.hiddenSeen = true; wait = true; break; }
++                    }
++                    if (wait) continue;
++                }
++                if (matched) releaseMissingVisible(ev.token);
+                 if (!matched || ev.status != 0 || dropped || doNotOutput) {
+                     if (ev.raw_idx != 0xFFFFFFFFu) {
+                         bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
+@@ -1159,6 +1252,7 @@ private:
+                 faulted = true;
+                 break;
+             }
++            if (vpuDrainedForFin) releaseMissingVisible(0u);
+ 
+             std::unique_lock<std::mutex> lk(mu);
+             if (!stopping && !faulted) {
+@@ -1387,6 +1481,7 @@ public:
+                 return;
+             }
+             firstAuSubmitted = true;
++            item.visible = auHasVisiblePicture(item.annexB.data(), uint32_t(item.annexB.size()), cfg);
+ 
+             const bool isAsync = (dfl & 1u) != 0u;
+             const bool canReplyNow = isAsync && (countLiveAsyncRepliesLocked() < kAsyncReplyCap);
+diff --git a/tools/stage1-kc/native-video/daemon/vt_dec_e2e.mm b/tools/stage1-kc/native-video/daemon/vt_dec_e2e.mm
+index 12c56fb..bf1133b 100644
+--- a/tools/stage1-kc/native-video/daemon/vt_dec_e2e.mm
++++ b/tools/stage1-kc/native-video/daemon/vt_dec_e2e.mm
+@@ -22,6 +22,8 @@
+ #include <mutex>
+ #include <thread>
+ #include <vector>
++#include <string>
++#include <algorithm>
+ 
+ #include "../X1EVpu33DecFixture.h"
+ 
+@@ -32,20 +34,21 @@ static uint64_t hashPixelBufferNv12(CVPixelBufferRef pb) {
+     const uint32_t h = uint32_t(CVPixelBufferGetHeight(pb));
+     const uint8_t *p0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+     const uint8_t *p1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
++    const uint32_t rowBytes = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? 2u * w : w;
+     const size_t s0 = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+     const size_t s1 = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+ 
+     uint64_t hash = 0xCBF29CE484222325ULL;
+     for (uint32_t y = 0; y < h; ++y) {
+         const uint8_t *row = p0 + y * s0;
+-        for (uint32_t x = 0; x < w; ++x) {
++        for (uint32_t x = 0; x < rowBytes; ++x) {
+             hash ^= row[x];
+             hash *= 0x100000001B3ULL;
+         }
+     }
+     for (uint32_t y = 0; y < h / 2u; ++y) {
+         const uint8_t *row = p1 + y * s1;
+-        for (uint32_t x = 0; x < w; ++x) {
++        for (uint32_t x = 0; x < rowBytes; ++x) {
+             hash ^= row[x];
+             hash *= 0x100000001B3ULL;
+         }
+@@ -77,6 +80,9 @@ static void splitAnnexB(const uint8_t *data, size_t len, std::vector<std::vector
+ }
+ 
+ struct DecOutCtx {
++    std::mutex mu;
++    std::vector<std::pair<double, uint64_t>> pics; /* time, checksum */
++    bool deep = false;
+     std::atomic<uint32_t> frames{0};
+     std::atomic<uint32_t> dropped{0};
+     std::atomic<uint32_t> errors{0};
+@@ -88,7 +94,7 @@ struct DecOutCtx {
+ static void decOutputCb(void *decompressionOutputRefCon, void *sourceFrameRefCon,
+                         OSStatus status, VTDecodeInfoFlags infoFlags,
+                         CVImageBufferRef imageBuffer, CMTime pts, CMTime dur) {
+-    (void)sourceFrameRefCon; (void)pts; (void)dur;
++    (void)sourceFrameRefCon; (void)dur;
+     auto *ctx = static_cast<DecOutCtx *>(decompressionOutputRefCon);
+     if (status == noErr && !imageBuffer && (infoFlags & kVTDecodeInfo_FrameDropped)) {
+         fprintf(stderr, "decOutputCb dropped (non-display): info=0x%x\n", unsigned(infoFlags));
+@@ -102,7 +108,9 @@ static void decOutputCb(void *decompressionOutputRefCon, void *sourceFrameRefCon
+     }
+     ctx->lastW.store(uint32_t(CVPixelBufferGetWidth(imageBuffer)), std::memory_order_relaxed);
+     ctx->lastH.store(uint32_t(CVPixelBufferGetHeight(imageBuffer)), std::memory_order_relaxed);
+-    ctx->lastFnv.store(hashPixelBufferNv12(imageBuffer), std::memory_order_relaxed);
++    const uint64_t fnv = hashPixelBufferNv12(imageBuffer);
++    ctx->lastFnv.store(fnv, std::memory_order_relaxed);
++    { std::lock_guard<std::mutex> lk(ctx->mu); ctx->pics.emplace_back(CMTimeGetSeconds(pts), fnv); }
+     ctx->frames.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+@@ -112,7 +120,7 @@ static bool createDecSession(CMVideoFormatDescriptionRef fmt, DecOutCtx *ctx,
+         (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+     };
+     NSDictionary *dstAttrs = @{
+-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
++        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(ctx->deep ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+     };
+     VTDecompressionOutputCallbackRecord cb = {decOutputCb, ctx};
+     OSStatus st = VTDecompressionSessionCreate(
+@@ -272,6 +280,7 @@ static bool runMp4Decode(const char *path, Mp4Stats &out, uint32_t maxFrames = 0
+     }
+ 
+     DecOutCtx ctx{};
++    ctx.deep = strstr(path, "10.mp4") != nullptr;
+     VTDecompressionSessionRef sess = nullptr;
+     CMVideoFormatDescriptionRef curFmt = nullptr;
+     bool isHw = false;
+@@ -338,6 +347,16 @@ static bool runMp4Decode(const char *path, Mp4Stats &out, uint32_t maxFrames = 0
+     [reader cancelReading];
+     const auto t1 = std::chrono::steady_clock::now();
+     out.decoded = ctx.frames.load();
++    if (FILE *f = maxFrames ? nullptr : fopen((std::string(path) + ".fnv").c_str(), "r")) { /* checksums of a software decoder */
++        std::sort(ctx.pics.begin(), ctx.pics.end());
++        unsigned long long want = 0; size_t i = 0, same = 0, n = 0; long firstBad = -1;
++        for (; fscanf(f, "%llx", &want) == 1; ++n, ++i) {
++            if (i < ctx.pics.size() && ctx.pics[i].second == want) ++same; else if (firstBad < 0) firstBad = long(i);
++        }
++        fclose(f);
++        printf("EXACT %s: %zu of %zu pictures identical, first different %ld\n", path, same, n, firstBad);
++        if (same != n || n != ctx.pics.size()) ctx.errors.fetch_add(1);
++    }
+     out.errors = ctx.errors.load();
+     out.hw = isHw;
+     out.w = ctx.lastW.load();
+diff --git a/tools/stage1-kc/native-video/test_vpu33_hfi_host.c b/tools/stage1-kc/native-video/test_vpu33_hfi_host.c
+index bdb6a96..7bb5056 100644
+--- a/tools/stage1-kc/native-video/test_vpu33_hfi_host.c
++++ b/tools/stage1-kc/native-video/test_vpu33_hfi_host.c
+@@ -165,6 +165,11 @@ int main(void)
+ 
+         assert(x1e_hfi_calc_dec_buf_sizes(X1E_HFI_CODEC_DEC_AV1, 3840u, 2176u, 8u, 11u, &dav1));
+         assert(dav1.raw_bytes == 12533760u);
++        X1EHfiDecBufSizes dav1_10; /* 10 bit: same raw and reference pictures as VP9 10 bit, same working memory as 8 bit */
++        assert(x1e_hfi_calc_dec_buf_sizes(X1E_HFI_CODEC_DEC_AV1, 3840u, 2176u, 10u, 11u, &dav1_10));
++        assert(dav1_10.raw_bytes == dvp9_10.raw_bytes && dav1_10.dpb_bytes == dvp9_10.dpb_bytes);
++        assert(dav1_10.line_bytes == dav1.line_bytes && dav1_10.partial_bytes == dav1.partial_bytes);
++        assert(!x1e_hfi_calc_dec_buf_sizes(X1E_HFI_CODEC_DEC_AV1, 3840u, 2176u, 12u, 11u, &dav1_10));
+         assert(dav1.non_comv_bytes == 0u && dav1.partial_bytes > 0u && dav1.comv_bytes > 0u);
+         assert(dav1.persist_bytes == 1865728u && dav1.bitstream_bytes == 7077888u);
+         assert(dav1.total_bytes < 864ull * 1048576ull);

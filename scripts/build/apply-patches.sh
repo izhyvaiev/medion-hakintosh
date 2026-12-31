@@ -18,8 +18,10 @@ outer() { # folder, patch
 B=$SH/build
 outer "$B/xnu-x1e" "$KIT/patches/kernel/0001-xnu-core-and-cluster-idle.patch"
 outer "$B/xnu-x1e" "$KIT/patches/kernel/0002-platform-hardware-clock.patch"
-outer "$B/ath12k/src" "$KIT/patches/ath12kwifi/0001-station-power-save.patch"
+outer "$B/xnu-x1e" "$KIT/patches/kernel/0004-xnu-nullfs.patch"
+for p in "$KIT"/patches/ath12kwifi/*.patch; do outer "$B/ath12k/src" "$p"; done
 outer "$DVM" "$KIT/patches/macos-droidvm/0001-kc-build-best-fit-data-segments.patch"
-rm -f "$B/ath12k/obj/src_nw_mainline.o" "$B/ath12k/obj/ath12k_mac.o"      # the object cache does not notice changed sources
+rm -f "$B/ath12k/obj/src_nw_mainline.o" "$B/ath12k/obj/src_nw_wifi.o" "$B/ath12k/obj/ath12k_mac.o"      # the object cache does not notice changed sources
 for f in "$B"/xnu-x1e/platform/ArmCpu/ArmCpu.cpp "$B"/xnu-x1e/26C60/platform/ArmCpu/ArmCpu.cpp; do
   [ ! -f "$f" ] || python3 "$KIT/scripts/build/fix-armcpu-irq-order.py" "$f"; done
+outer "$B/xnu-x1e" "$KIT/patches/kernel/0003-xnu-light-and-deep-sleep.patch"      # last: it expects the fixed ArmCpu.cpp

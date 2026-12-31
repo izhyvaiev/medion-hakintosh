@@ -26,7 +26,7 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Clock | ✅ | Read from the hardware clock |
 | YouTube, Telegram, FarPlay | ✅ | Telegram needs a rebuilt graphics driver |
 | Netflix | ⚠️ | In Vivaldi. Not in Safari (error S7706), and there is no plan to change that |
-| Sleep, closing the lid | ❌ | Not set up. Shut down instead. [What others have achieved](docs/sleep.md) |
+| Sleep, closing the lid | ✅ | Closed lid sleeps at about 1.7 W, opening it wakes. Windows needs 0.2 W, see [sleep](docs/sleep.md) |
 | Fingerprint reader | ❌ | No driver |
 | HDMI, external screens, USB4/Thunderbolt, NPU, AirDrop | ❔ | Not tested on this laptop |
 | macOS updates, Apple Account | ⛔ | Keep updates off: the kernel only fits this exact build. Signing in is not tested |

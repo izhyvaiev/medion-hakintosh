@@ -35,7 +35,8 @@ Afterwards, with everything automatic: 1.2 GB of random data written, caches dro
 
 ## Good to know
 
-- The link sleep counters of the chip stay at 0. The gain appears exactly when the switch is set, but the sleep itself is not proven by a counter.
+- The link sleep counters used to read 0 because the driver looked in the wrong register block. Since patch 0021 `debug.x1e_nvme_power` and `debug.x1e_wifi_power` show real numbers: both links reach L1.2.
+- With the lid closed the laptop sleeps at about 1.7 W, see [sleep.md](sleep.md).
 - On battery the processor needs about ten steps to full speed for sudden background work, and three while you type or move the pointer.
 - The first Wi-Fi answer after a pause can take a little longer.
 - The kernel log goes to the SSD once a minute instead of 512 KB every 3 seconds. After a hard freeze the last minute is missing.

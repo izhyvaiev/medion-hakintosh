@@ -23,6 +23,10 @@ Applied by `scripts/build/apply-patches.sh` to fixed versions: Snapdragon-Hackin
 | 0015 sleeping helper | The decoder helper keeps a processor core busy | It learns the time per picture and sleeps for most of it | |
 | 0016 no copies | The processor copies every decoded picture | The chip writes straight into the app's picture | file `/private/var/db/x1e-vtpv-direct-disabled` |
 | 0017 Bluetooth Low Energy | Other devices cannot find the laptop; Okta Verify says "session expired" | See below. By JohnWJ-co, from [#120](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/120) | `x1e-bt-madv=0` |
+| 0018 lid | Closing the lid does nothing | The sensor was read only for sleep. Now it turns the panel off and tells macOS | `x1e-lid=0` |
+| 0019 sleep, drivers | The log could hit an SSD queue in use; Wi-Fi dropped after waking | Log only when the queue is free; "on" while on changes nothing. Wi-Fi part from [#113](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/113) | |
+| 0020 sleep, devices | Devices keep running while the cores sleep | Each part gives back clocks and supplies, [sleep.md](sleep.md) | one switch each |
+| 0021 sleep, USB and lid | USB alone needed 2 W; sleep had to be started by hand | Links to U3, PHYs suspend, empty USB-C off. Sleep is on a minute after the start | `debug.x1e_sleep_enable=0` |
 
 ### The webcam, three causes in a row
 
@@ -63,10 +67,14 @@ The refused filter commands `0xFCE9` ([#40](https://github.com/sqlsec/Snapdragon
 
 - **0001** Idle cores sleep through the firmware interface PSCI instead of only waiting. A cluster may be switched off only by its last core, otherwise the firmware refuses.
 - **0002** Reads the hardware clock over SPMI. Before, macOS always started on a fixed date.
+- **0003** Light and deep sleep: cores off through PSCI, wake by lid, key, power button or timer. From [host2318's branch](https://github.com/host2318/Snapdragon-Hackintosh/tree/yoga-x1p64-eco) for the Yoga, adapted to this kernel, plus the step from light to deep sleep when the lid is closed. Applied after `fix-armcpu-irq-order.py`.
+- **0004** Builds `nullfs` into the kernel. macOS uses it to run apps from the Downloads folder in isolation; without it the Spotify installer fails with error -36.
 
 ## `ath12kwifi/`
 
 **0001** Station power save. The switch existed in the Linux stack, but nothing turned it on, and the driver missed the change because the kernel now reports it through another call.
+
+**0002** The Wi-Fi chip rests in its M3 state while the laptop sleeps, and wakes without loading its firmware again. From the same branch as kernel/0003.
 
 ## `nativemetal/`
 

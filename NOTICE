@@ -14,7 +14,10 @@ patches/snapdragon-hackintosh/0013 is the video part of sqlsec/Snapdragon-Hackin
 patches/snapdragon-hackintosh/0017 is the Bluetooth part of pull request #120 by JohnWJ-co (MIT).
 patches/snapdragon-hackintosh/0016 follows the design of the zero-copy video path by Leo Zhang and yzddMr6 in the UniXNU ports to
 the Xiaomi Pad 8 Pro and OnePlus Pad 2 Pro (BSD-2-Clause-Patent).
-patches/kernel/0001 changes files of Apple's open source XNU (APSL 2.0). patches/ath12kwifi changes Ath12kWifi / Linux ath12k sources.
+patches/snapdragon-hackintosh/0018 follows an idea of pull request #108 by yuanliang160 (MIT); 0019 contains part of pull request #113 (MIT).
+patches/snapdragon-hackintosh/0020, patches/kernel/0003 and patches/ath12kwifi/0002 are based on the Yoga sleep work of
+host2318/Snapdragon-Hackintosh (branch yoga-x1p64-eco) and pull request #29 (MIT; changes to XNU under APSL 2.0).
+patches/kernel/0001, 0003 and 0004 change files of Apple's open source XNU (APSL 2.0). patches/ath12kwifi changes Ath12kWifi / Linux ath12k sources.
 
 Register sequences and values were taken as facts from public Linux sources and device trees. No Linux code was copied.
 There are no Apple, Qualcomm or Medion files in this repository. Not affiliated with Apple, Qualcomm, Microsoft or Medion.

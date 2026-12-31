@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Thu, 31 Dec 2026 06:35:21 +0000
+Subject: [PATCH] display: the lid switch turns the panel off and tells macOS
+
+The lid sensor (GPIO 92) was read only for sleep, so without sleep macOS
+never heard about it. Now it is read all the time, debounced, and nothing
+happens until it has said "open" once, so a stuck sensor cannot black out
+the screen. The battery savers also run while the lid is closed.
+
+Telling macOS without sleep follows sqlsec/Snapdragon-Hackintosh#108
+by yuanliang160.
+---
+ .../native-display/X1EGopDisplay.cpp          | 103 +++++++++++-------
+ tools/stage1-kc/native-display/X1ELid.h       |  33 ++++++
+ 2 files changed, 97 insertions(+), 39 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/X1ELid.h
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 6bac754..4bc128d 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -43,6 +43,7 @@
+ #include "X1EDpu10Bit.h"
+ #include "X1ECpuFreq.h"
+ #include "X1ESaver.h"
++#include "X1ELid.h"
+ #include "X1EMemlat.h"
+ #include "X1ETsens.h"
+ #include "X1EYogaEC.h"
+@@ -856,6 +857,7 @@ private:
+     uint32_t fSurfaceFormat;
+     bool fDisplayOn;
+ public:
++    bool displayOn() const { return __atomic_load_n(&fDisplayOn, __ATOMIC_ACQUIRE); }
+     uint64_t fFrames;
+ private:
+     uint64_t fLayerShape;             // bring-up: the layers of the last swap, logged when they change
+@@ -1311,6 +1313,7 @@ static int gX1EEdpAuxState = 0;
+ static IOLock *gX1EEdpAuxLock = nullptr;
+ static uint16_t gX1EBrightnessMaxRaw = 2047u;
+ static uint16_t gX1EBrightnessRaw = 1024u;
++static volatile int gX1ELidDark = 0;                    // 1 while the lid is closed: nothing may light the panel
+ static uint16_t gX1EBrightnessSavedRaw = 1024u;
+ static int gX1EBrightnessPct = 50;
+ static bool gX1EBrightnessInited = false;
+@@ -1693,6 +1696,12 @@ int x1eEdpSetRaw(uint16_t raw, bool saveForWake)
+         gX1EEdpAuxLock = IOLockAlloc();
+     if (gX1EEdpAuxLock)
+         IOLockLock(gX1EEdpAuxLock);
++    if (raw > 0u && __atomic_load_n(&gX1ELidDark, __ATOMIC_ACQUIRE)) {   // remember it for the moment the lid opens
++        if (saveForWake) gX1EBrightnessSavedRaw = raw;
++        if (gX1EEdpAuxLock)
++            IOLockUnlock(gX1EEdpAuxLock);
++        return 0;
++    }
+ 
+     if (x1ePmicPwmInitLocked()) {
+         uint16_t readback = 0;
+@@ -2415,7 +2424,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+         gX1ECpuAnimStreak = 0u;
+     }
+     const int saverMode = __atomic_load_n(&gX1ESaver, __ATOMIC_RELAXED);
+-    const bool saver = saverMode == 1 || (saverMode == 2 && __atomic_load_n(&gX1EOnBattery, __ATOMIC_RELAXED));
++    const bool saver = saverMode == 1 || (saverMode == 2 && (__atomic_load_n(&gX1EOnBattery, __ATOMIC_RELAXED) || __atomic_load_n(&gX1ELidDark, __ATOMIC_RELAXED)));
+     if (shared) __atomic_store_n(&shared->batterySaver, saver ? 1u : 0u, __ATOMIC_RELAXED);   // graphics and USB follow
+     static int lastSaver = -1;
+     if (lastSaver != static_cast<int>(saver)) {                                             // only on a change: the switch stays usable by hand
+@@ -4927,10 +4936,6 @@ static volatile uint32_t *gX1ELidReg = nullptr;
+ static thread_call_t gX1ELidPollCall = nullptr;
+ static IONotifier *gX1ESleepNotifier = nullptr;
+ static volatile int32_t gX1ELidOpenCached = 1;
+-static bool gX1ELidPublished = false;
+-static int32_t gX1ELidReportedState = -1;
+-static int32_t gX1ELidCandState = -1;
+-static uint32_t gX1ELidCandStreak = 0u;
+ static bool gX1ELidSysctlRegistered = false;
+ 
+ static int x1eReadLidOpenRaw()
+@@ -4959,6 +4964,39 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_open, CTLTYPE_INT | CTLFLAG_RD | CTL
+                   nullptr, 0, x1eLidOpenSysctl, "I",
+                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
+ 
++static x1e_lid::State gX1ELid;                           // only touched by x1eLidPollTick
++static volatile int gX1ELidMode = 2;
++static uint32_t gX1ELidCloses = 0, gX1ELidOpens = 0;
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int *>(&gX1ELidMode), 0,
++                  sysctl_handle_int, "I", "closing the lid: 0 ignored, 1 panel light off, 2 also tell macOS");
++
++static int x1eLidStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    XnuDisplay *d = gX1EDisplay;
++    X1EPlatformShared *shared = x1ePlatformShared();
++    char b[160];
++    snprintf(b, sizeof(b), "mode=%d raw=%d open=%d told=%d dark=%d closes=%u opens=%u screen=%d light=%u saved=%u saver=%u", gX1ELidMode,
++             x1eReadLidOpenRaw(), gX1ELid.open, gX1ELid.told, gX1ELidDark, gX1ELidCloses, gX1ELidOpens, d && d->displayOn(),
++             gX1EBrightnessRaw, gX1EBrightnessSavedRaw, shared ? shared->batterySaver : 0u);
++    return SYSCTL_OUT(req, b, strlen(b) + 1);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, x1eLidStatusSysctl, "A", "lid switch, panel light and what macOS was told");
++
++static void x1eLidDark(bool dark)
++{
++    if (dark == (__atomic_load_n(&gX1ELidDark, __ATOMIC_ACQUIRE) != 0)) return;
++    if (dark) {
++        if (gX1EBrightnessRaw > 0u) gX1EBrightnessSavedRaw = gX1EBrightnessRaw;
++        __atomic_store_n(&gX1ELidDark, 1, __ATOMIC_RELEASE);
++        (void)x1eEdpSetRaw(0u, false);
++    } else {
++        __atomic_store_n(&gX1ELidDark, 0, __ATOMIC_RELEASE);
++        XnuDisplay *d = gX1EDisplay;     // if macOS switched the screen off, its way back on sets the light
++        if (d && d->displayOn()) (void)x1eEdpSetRaw(gX1EBrightnessSavedRaw > 0u ? gX1EBrightnessSavedRaw : 1024u, true);
++    }
++}
++
+ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+ {
+     const int curOpen = x1eReadLidOpenRaw();
+@@ -4966,38 +5004,20 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+     X1EPlatformShared *shared = x1ePlatformShared();
+     if (shared)
+         __atomic_store_n(&shared->lidOpen, curOpen ? 1u : 0u, __ATOMIC_RELEASE);
+-
+-    if (x1e_sleep_enabled() && (!shared || __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) == 0u)) {
++    const int mode = __atomic_load_n(&gX1ELidMode, __ATOMIC_ACQUIRE);
++    const x1e_lid::Event ev = x1e_lid::step(gX1ELid, curOpen != 0);
++    if (ev == x1e_lid::kClosed) gX1ELidCloses++;
++    if (ev == x1e_lid::kOpened) gX1ELidOpens++;
++    if (ev != x1e_lid::kNone) IOLog("[medion-lid] %s\n", ev == x1e_lid::kOpened ? "opened" : "closed");
++    x1eLidDark(mode != 0 && !gX1ELid.open);
++    const bool sleeping = shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
++    if ((mode == 2 || x1e_sleep_enabled()) && x1e_lid::tell(gX1ELid, sleeping)) {
+         if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+-            if (!gX1ELidPublished) {
+-                gX1ELidPublished = true;
+-                gX1ELidReportedState = curOpen;
+-                gX1ELidCandState = curOpen;
+-                gX1ELidCandStreak = 0u;
+-                rd->receivePowerNotification(kIOPMEnableClamshell |
+-                                             (curOpen ? kIOPMClamshellOpened : kIOPMClamshellClosed));
+-                IOLog("[x1e-sleep] Clamshell monitor initialized (GPIO92 lid=%d)\n", curOpen);
+-            } else if (curOpen != gX1ELidReportedState) {
+-                if (curOpen == gX1ELidCandState) {
+-                    if (++gX1ELidCandStreak >= 3u) { // 150 ms debounce (3 * 50 ms)
+-                        gX1ELidReportedState = curOpen;
+-                        gX1ELidCandStreak = 0u;
+-                        if (curOpen) {
+-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
+-                            IOLog("[x1e-sleep] Lid OPENED -> notifying IOPMrootDomain\n");
+-                        } else {
+-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
+-                            IOLog("[x1e-sleep] Lid CLOSED -> notifying IOPMrootDomain (triggering sleep)\n");
+-                        }
+-                    }
+-                } else {
+-                    gX1ELidCandState = curOpen;
+-                    gX1ELidCandStreak = 1u;
+-                }
+-            } else {
+-                gX1ELidCandState = curOpen;
+-                gX1ELidCandStreak = 0u;
+-            }
++            const bool first = gX1ELid.told < 0;
++            gX1ELid.told = gX1ELid.open ? 1 : 0;
++            rd->receivePowerNotification(kIOPMEnableClamshell | (gX1ELid.open ? kIOPMClamshellOpened : kIOPMClamshellClosed) |
++                                         (gX1ELid.open && !first ? kIOPMSetValue : 0));
++            IOLog("[medion-lid] macOS told: %s (sleep %s)\n", gX1ELid.open ? "open" : "closed", x1e_sleep_enabled() ? "on" : "off");
+         }
+     }
+ 
+@@ -5069,9 +5089,6 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
+         if (x1e_sleep_enabled() && lidOpen) {
+             if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+-                gX1ELidReportedState = 1;
+-                gX1ELidCandState = 1;
+-                gX1ELidCandStreak = 0u;
+                 rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened);
+             }
+         }
+@@ -5182,6 +5199,12 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
+     x1eAlsPublishStart();
+     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
++    sysctl_register_oid(&sysctl__debug_x1e_lid);
++    sysctl_register_oid(&sysctl__debug_x1e_lid_status);
++    {
++        uint32_t lidMode = 2;
++        if (PE_parse_boot_argn("x1e-lid", &lidMode, sizeof(lidMode)) && lidMode <= 2u) gX1ELidMode = static_cast<int>(lidMode);
++    }
+     gX1ELidSysctlRegistered = true;
+     (void)x1eReadLidOpenRaw();
+     if (!gX1ESleepNotifier)
+@@ -5645,6 +5668,8 @@ void XnuDisplay::stop(IOService *provider)
+             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+             if (gX1ELidSysctlRegistered) {
+                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
++                sysctl_unregister_oid(&sysctl__debug_x1e_lid);
++                sysctl_unregister_oid(&sysctl__debug_x1e_lid_status);
+                 gX1ELidSysctlRegistered = false;
+             }
+             gX1ECursorSysctlsRegistered = false;
+diff --git a/tools/stage1-kc/native-display/X1ELid.h b/tools/stage1-kc/native-display/X1ELid.h
+new file mode 100644
+index 0000000..c497bf5
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1ELid.h
+@@ -0,0 +1,33 @@
++// Lid switch: debounce and what follows from it. No hardware access here, so it can be tested on any machine.
++#pragma once
++#include <stdint.h>
++namespace x1e_lid {
++enum Event { kNone, kOpened, kClosed };
++struct State {
++    bool     seenOpen = false;     // nothing happens until the sensor has said "open" once: a stuck sensor cannot black out the screen
++    bool     open = true;          // debounced state
++    uint32_t streak = 0;
++    int      told = -1;            // what macOS was told last: -1 nothing, 0 closed, 1 open
++};
++static constexpr uint32_t kStable = 3;   // readings in a row, 50 ms apart
++static inline Event step(State &s, bool raw)
++{
++    if (raw == s.open) {
++        s.streak = 0;
++        if (raw) s.seenOpen = true;
++        return kNone;
++    }
++    if (++s.streak < kStable) return kNone;
++    s.streak = 0;
++    if (raw) { s.open = true; s.seenOpen = true; return kOpened; }
++    if (!s.seenOpen) return kNone;
++    s.open = false;
++    return kClosed;
++}
++// Should macOS be told now? Closing is held back while the system is on its way into or out of sleep, opening never.
++static inline bool tell(const State &s, bool sleeping)
++{
++    if (!s.seenOpen || s.told == static_cast<int>(s.open)) return false;
++    return s.open || !sleeping;
++}
++}

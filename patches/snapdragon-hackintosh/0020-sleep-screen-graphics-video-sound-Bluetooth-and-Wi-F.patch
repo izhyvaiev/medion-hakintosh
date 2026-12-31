@@ -1,0 +1,3674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Thu, 31 Dec 2026 06:35:21 +0000
+Subject: [PATCH] sleep: screen, graphics, video, sound, Bluetooth and Wi-Fi
+ rest
+
+Every part gives back its clocks and supplies on the way into sleep and
+takes them again on waking. The screen supply (GPIO 54) and the backlight
+driver of the Medion are switched too, and the link is always trained
+anew: the shortcut "lanes report locked" left the descrambler unset and
+showed blue noise. The board controller is told about standby on its own
+bus (0xB94000, address 0x76, register 0x23).
+
+Based on the Yoga Slim 7x work in Snapdragon-Hackintosh (#29 and the
+branch behind #208).
+---
+ tools/stage1-kc/native-audio/X1EAudioEngine.h | 118 ++-
+ tools/stage1-kc/native-bt/X1EBluetooth.cpp    | 160 +++-
+ tools/stage1-kc/native-bt/X1EGeniUart.c       |  50 ++
+ tools/stage1-kc/native-bt/X1EGeniUart.h       |   2 +
+ tools/stage1-kc/native-display/MedionRest.h   | 764 ++++++++++++++++++
+ .../stage1-kc/native-display/X1EBoardPower.h  | 446 ++++++++++
+ tools/stage1-kc/native-display/X1EEdpLink.h   | 517 ++++++++++++
+ .../native-display/X1EGopDisplay.cpp          |  84 ++
+ .../native-display/X1EPlatformShared.h        |   3 +
+ .../native-display/X1EPowerContract.h         |  91 +++
+ tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp    |  28 +-
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp   | 192 ++++-
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.h     |   5 +
+ .../stage1-kc/native-gpu/X1EAdrenoService.cpp |  28 +
+ tools/stage1-kc/native-video/X1EVpu33Engine.h | 137 ++++
+ tools/stage1-kc/native-wifi/X1EApple80211.cpp |   6 +
+ tools/stage1-kc/native-wifi/X1EWifi.cpp       | 396 ++++++++-
+ .../stage1-kc/native-wifi/X1EWifiSleepMask.h  |  88 ++
+ 18 files changed, 3101 insertions(+), 14 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/MedionRest.h
+ create mode 100644 tools/stage1-kc/native-display/X1EBoardPower.h
+ create mode 100644 tools/stage1-kc/native-display/X1EEdpLink.h
+ create mode 100644 tools/stage1-kc/native-display/X1EPowerContract.h
+ create mode 100644 tools/stage1-kc/native-wifi/X1EWifiSleepMask.h
+
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index 36ca171..cec828f 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -303,6 +303,8 @@ struct EngineState {
+     volatile uint32_t prmMask = 0;
+     volatile uint32_t prmStatus = 0;
+     volatile uint32_t railMask = 0;
++    volatile uint32_t parkReq = 0u, workerParked = 0u;     // sound rests during sleep
++    uint32_t restRails = 0u, restPrm = 0u, restJack = 0u, resting = 0u;
+     volatile uint32_t memHandle = 0;
+     volatile uint32_t graphSteps = 0;
+     volatile uint32_t spkGraphOk = 0;
+@@ -645,7 +647,61 @@ static bool bringUpPrm()
+ }
+ 
+ // ---- Step 40: LDO rails (ldob15=1.8V, ldob12=1.2V) via RPMh active TCS 2 ----
+-static void voteWsaRails()
++static constexpr struct { uint32_t id; uint32_t bit; } kPrmClks[11] = {
++    { 0x30Cu,  2u }, // TX_CORE_MCLK (DT 57)
++    { 0x305u,  3u }, // WSA_CORE_MCLK
++    { 0x306u,  4u }, // WSA_CORE_NPL_MCLK
++    { 0x310u,  5u }, // WSA2_CORE_MCLK
++    { 0x311u,  6u }, // WSA2_CORE_2X_MCLK
++    { 0x307u,  7u }, // VA_CORE_MCLK
++    { 0x308u,  8u }, // VA_CORE_2X_MCLK
++    { 0x314u,  9u }, // WSA_CORE_TX_MCLK (DT 66 - Yoga Slim 7x WSA0 MCLK!)
++    { 0x315u, 10u }, // WSA_CORE_TX_2X_MCLK (WSA0 2X / SoundWire!)
++    { 0x316u, 11u }, // WSA2_CORE_TX_MCLK (DT 68 - Yoga Slim 7x WSA2 MCLK!)
++    { 0x317u, 12u }, // WSA2_CORE_TX_2X_MCLK (WSA2 2X / SoundWire!)
++};
++
++static uint32_t releasePrm()
++{
++    uint32_t curMask = gEng.prmMask;
++    if (curMask == 0u || !x1eAudioGlinkIsUp())
++        return 0u;
++    uint8_t pkt[X1E_GPR_MAX_PACKET];
++    uint32_t relMask = 0u;
++    for (int c = 10; c >= 0; --c) {
++        const uint32_t bit = 1u << kPrmClks[c].bit;
++        if ((curMask & bit) == 0u) continue;
++        uint32_t st = 0xFFu;
++        if (sendCmdWait(pkt, x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
++                                              kPrmClks[c].id, 0u, 0u),
++                        X1E_AR_OP_PRM_RELEASE, &st)) {
++            curMask &= ~bit;
++            relMask |= bit;
++        }
++    }
++    if (curMask & (1u << 1)) {
++        uint32_t st = 0xFFu;
++        if (sendCmdWait(pkt, x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
++                                             X1E_AR_HW_DCODEC, 0),
++                        X1E_AR_OP_PRM_RELEASE, &st)) {
++            curMask &= ~(1u << 1);
++            relMask |= (1u << 1);
++        }
++    }
++    if (curMask & (1u << 0)) {
++        uint32_t st = 0xFFu;
++        if (sendCmdWait(pkt, x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
++                                             X1E_AR_HW_MACRO, 0),
++                        X1E_AR_OP_PRM_RELEASE, &st)) {
++            curMask &= ~(1u << 0);
++            relMask |= (1u << 0);
++        }
++    }
++    gEng.prmMask = curMask;
++    return relMask;
++}
++
++static void setWsaRailsPower(bool on)
+ {
+     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+     if (!db) return;
+@@ -672,6 +728,7 @@ static void voteWsaRails()
+         for (unsigned r = 0; r < 3u; ++r) {
+             QcomRpmhResource res;
+             if (qcom_cmd_db_find(db, kCmdDbSize, rails[r].name, &res) == 0) {
++                if (!on) { sendRpmh(res.address + 4u, 0u); gEng.railMask &= ~(1u << rails[r].bit); continue; }
+                 sendRpmh(res.address + 8u, 7u);           // HPM
+                 sendRpmh(res.address + 0u, rails[r].mv);  // voltage mV
+                 sendRpmh(res.address + 4u, 1u);           // enable
+@@ -684,6 +741,8 @@ static void voteWsaRails()
+     IOFreeData(db, kCmdDbSize);
+ }
+ 
++static void voteWsaRails() { setWsaRailsPower(true); }
++
+ // ---- Stage-1 APPS SMMU (0x15000000) + normal XNU RAM DMA buffer (no carveout writes!) ----
+ // Mirrors X1EFastRpcStd.h's hardware-verified APPS SMMU setup on Lenovo Yoga Slim 7x.
+ static int setupSmmuAndDma()
+@@ -2213,6 +2272,19 @@ static void workerThread(void *, wait_result_t)
+     }
+ 
+     for (;;) {
++        if (__atomic_load_n(&gEng.parkReq, __ATOMIC_ACQUIRE) != 0u) {   // sleep: everything quiet, then wait here
++            gEng.probes = {}; gEng.toneMode = false;
++            cancelDout();
++            if (gEng.spkRunning) stopOutputPath();
++            if (gEng.micRunning) stopInputPath();
++            jackStopAll();
++            if (gJack && gJack->state == kJackReady) { gEng.restJack = 1u; jackDown("SLEEP", kJackParked); }
++            __atomic_store_n(&gEng.workerParked, 1u, __ATOMIC_RELEASE);
++            while (__atomic_load_n(&gEng.parkReq, __ATOMIC_ACQUIRE) != 0u) IOSleep(20);
++            __atomic_store_n(&gEng.workerParked, 0u, __ATOMIC_RELEASE);
++            if (gEng.restJack && gJack) { gEng.restJack = 0u; gJack->forced = 0u; gJack->tries = 0u; gJack->state = kJackOff; gJack->startMs = nowMs() + 500u; }
++            continue;
++        }
+         uint32_t sreq = __atomic_exchange_n(&gEng.stepReq, 0u, __ATOMIC_ACQ_REL);
+         if (sreq >= 70u && sreq <= 85u) { jackRequest(sreq); sreq = 0u; }
+         const uint32_t creq = __atomic_exchange_n(&gEng.ctrlReq, 0u, __ATOMIC_ACQ_REL);
+@@ -2319,6 +2391,50 @@ static inline void formatStatus(char *buf, size_t cap)
+         __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE));
+ }
+ 
++// Sound rests during sleep. 1 = amplifier supplies off, 2 = also give back every clock the sound processor holds for us.
++static constexpr uint32_t kMedionJackClks[2] = { 0x313u, 0x312u };        // headphone block, asked for in X1EJack.h
++static inline void medionSoundRest(uint32_t mode)
++{
++    if (!mode || gEng.bootMode == 0 || !gEng.lock || gEng.resting || gEng.stage != 70) return;
++    const uint64_t t0 = nowMs();
++    __atomic_store_n(&gEng.parkReq, 1u, __ATOMIC_RELEASE);
++    for (uint32_t w = 0u; w < 3000u && !__atomic_load_n(&gEng.workerParked, __ATOMIC_ACQUIRE); w += 5u) IOSleep(5);
++    if (!__atomic_load_n(&gEng.workerParked, __ATOMIC_ACQUIRE)) {        // never pull supplies from under a busy worker
++        __atomic_store_n(&gEng.parkReq, 0u, __ATOMIC_RELEASE);
++        IOLog("[medion-rest] sound did not become quiet, left on\n");
++        return;
++    }
++    gEng.resting = 1u;
++    if (gEng.swr0.mmio.va) wr32(gEng.swr0.mmio.va, 0x5060u, 0u);
++    if (gEng.swr2.mmio.va) wr32(gEng.swr2.mmio.va, 0x5060u, 0u);
++    if (gEng.railMask) { setWsaRailsPower(false); gEng.restRails = 1u; }
++    uint32_t rel = 0u;
++    if (mode >= 2u && gEng.prmMask && x1eAudioGlinkIsUp()) {
++        MmioMap *const wsa[2] = { &gEng.wsa0Map, &gEng.wsa2Map };
++        for (auto *m : wsa) if (m->va) { wr32(m->va, 0x008u, rd32(m->va, 0x008u) & ~1u); wr32(m->va, 0x000u, rd32(m->va, 0x000u) & ~1u); }
++        gEng.restPrm = 1u;
++        uint8_t pkt[X1E_GPR_MAX_PACKET];
++        for (uint32_t i = 0u; i < sizeof(kMedionJackClks) / sizeof(kMedionJackClks[0]); i++) {
++            uint32_t st = 0xFFu;
++            (void)sendCmdWait(pkt, x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token, kMedionJackClks[i], 0u, 0u), X1E_AR_OP_PRM_RELEASE, &st);
++        }
++        rel = releasePrm();
++    }
++    IOLog("[medion-rest] sound resting after %llu ms (rails %#x, clocks given back %#x, still held %#x)\n", nowMs() - t0, gEng.railMask, rel, gEng.prmMask);
++}
++static inline void medionSoundWake()
++{
++    if (!gEng.resting) return;
++    const uint64_t t0 = nowMs();
++    bool ok = true;
++    if (gEng.restPrm) { ok = false; for (int i = 0; i < 3 && !ok; i++) ok = x1eAudioGlinkIsUp() && bringUpPrm(); }
++    if (gEng.restRails) setWsaRailsPower(true);
++    if (ok) { const int32_t s = gEng.stage; initLpiPins(); initVaMacro(); initWsaAndSwr(); gEng.stage = s; }
++    gEng.restRails = gEng.restPrm = gEng.resting = 0u;
++    __atomic_store_n(&gEng.parkReq, 0u, __ATOMIC_RELEASE);
++    IOLog("[medion-rest] sound back after %llu ms (%s, rails %#x, clocks %#x)\n", nowMs() - t0, ok ? "ok" : "FAILED", gEng.railMask, gEng.prmMask);
++}
++
+ static inline void startIfEnabled()
+ {
+     // Default mode=1 (zero-MMIO dormant until explicitly triggered via sysctl debug.x1e_audio_ctrl)
+diff --git a/tools/stage1-kc/native-bt/X1EBluetooth.cpp b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+index a681ab5..1f77eb9 100644
+--- a/tools/stage1-kc/native-bt/X1EBluetooth.cpp
++++ b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+@@ -32,6 +32,7 @@
+ #include <stdarg.h>
+ #include <string.h>
+ #include "../native-display/X1EPlatformShared.h"
++#include "../native-display/X1EPowerContract.h"
+ 
+ extern "C" {
+ #include "X1EGeniUart.h"
+@@ -41,6 +42,7 @@ extern "C" {
+ void thread_set_thread_name(thread_t th, const char *name);
+ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                            uint32_t *readback, uint64_t *router);
++IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+ extern volatile uint64_t x1e_bt_h4_pacfix_count;
+ }
+ 
+@@ -140,9 +142,22 @@ struct BtState {
+     uint32_t irqWindowCount = 0;
+     uint32_t workerPending = 0;
+     uint32_t lastOpenGen = 0;
++    // M3/R2: 系统睡眠停放、SE6 独占时钟门控与电源树遥测
++    volatile uint32_t sleepMode = 0u;
++    volatile uint32_t parkReq = 0u;
++    volatile uint32_t workerParked = 0u;
++    volatile uint32_t suspended = 0u;
++    volatile uint32_t clkGated = 0u;
++    volatile uint32_t vote2Sleep = 0u;
++    volatile uint32_t cbcrS6Sleep = 0u;
++    volatile int32_t  lastClkErr = 0;
++    volatile uint64_t sleepOk = 0;
++    volatile uint64_t wakeOk = 0;
++    volatile uint64_t lastSleepMs = 0;
++    volatile uint64_t lastWakeMs = 0;
+ 
+     // Backpressure staging for host RX frames when /dev/cu.BLTH FIFO is temporarily full
+-    uint8_t hostPending[kHostPendingMax];
++    uint8_t *hostPending = nullptr;   // kHostPendingMax bytes, allocated at start: the space for static driver data is full
+     size_t hostPendingOff = 0;
+     size_t hostPendingLen = 0;
+ 
+@@ -614,6 +629,22 @@ void runB2Loop()
+     uint8_t txChunk[512];
+ 
+     for (;;) {
++        if (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) != 0u) {
++            /* M3: 系统睡眠期停放蓝牙工作线程，彻底停止触碰 GENI UART MMIO 与 200 ms 定时轮询 */
++            x1e_geni_uart_set_rx_irq(&gBt.uart, false);
++            __atomic_store_n(&gBt.workerParked, 1u, __ATOMIC_RELEASE);
++            while (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) != 0u) {
++                assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.parkReq)), THREAD_UNINT);
++                if (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) == 0u) {
++                    clear_wait(current_thread(), THREAD_AWAKENED);
++                    break;
++                }
++                thread_block(THREAD_CONTINUE_NULL);
++            }
++            __atomic_store_n(&gBt.workerParked, 0u, __ATOMIC_RELEASE);
++            continue;
++        }
++
+         bool didWork = false;
+ 
+         if (X1EPlatformShared *shared = x1ePlatformShared()) {
+@@ -947,6 +978,42 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+     return SYSCTL_OUT(req, buf, static_cast<size_t>(n));
+ }
+ 
++int btSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    (void)arg1;
++    (void)arg2;
++    int val = static_cast<int>(__atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE));
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || !req->newptr)
++        return err;
++    if (val < 0 || val > 2)
++        return EINVAL;
++    __atomic_store_n(&gBt.sleepMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
++    return 0;
++}
++
++int btSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    if (req->newptr)
++        return EPERM;
++    char buf[256] = {};
++    snprintf(buf, sizeof(buf),
++             "mode=%u susp=%u parked=%u irq_att=%u clk_gated=%u vote2_sleep=%#x cbcr_s6_sleep=%#x clk_err=%d sleep_ok=%llu wake_ok=%llu last_sleep_ms=%llu last_wake_ms=%llu",
++             __atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE),
++             __atomic_load_n(&gBt.suspended, __ATOMIC_ACQUIRE),
++             __atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE),
++             gBt.irqAttached ? 1u : 0u,
++             __atomic_load_n(&gBt.clkGated, __ATOMIC_ACQUIRE),
++             __atomic_load_n(&gBt.vote2Sleep, __ATOMIC_RELAXED),
++             __atomic_load_n(&gBt.cbcrS6Sleep, __ATOMIC_RELAXED),
++             __atomic_load_n(&gBt.lastClkErr, __ATOMIC_RELAXED),
++             static_cast<unsigned long long>(__atomic_load_n(&gBt.sleepOk, __ATOMIC_RELAXED)),
++             static_cast<unsigned long long>(__atomic_load_n(&gBt.wakeOk, __ATOMIC_RELAXED)),
++             static_cast<unsigned long long>(__atomic_load_n(&gBt.lastSleepMs, __ATOMIC_RELAXED)),
++             static_cast<unsigned long long>(__atomic_load_n(&gBt.lastWakeMs, __ATOMIC_RELAXED)));
++    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
++}
++
+ } // namespace
+ 
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -959,6 +1026,12 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_vsc_rule, CTLTYPE_STRING | CTLFLAG_RW
+                   nullptr, 0, vscRuleSysctl, "A", "X1E Bluetooth H4 VSC rule table");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_trace_data, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, traceDataSysctl, "I", "X1E Bluetooth H4 trace ACL/SCO/ISO frames");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_sleep_mode,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, btSleepModeSysctl, "I", "X1E M3/R2: Bluetooth sleep quiesce mode (0=off, 1=park+mask-irq, 2=+gate-se6-clk)");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_sleep_stats,
++                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, btSleepStatsSysctl, "A", "X1E M3: Bluetooth sleep quiesce telemetry");
+ 
+ class X1EBluetooth : public IOService {
+     OSDeclareDefaultStructors(X1EBluetooth)
+@@ -968,6 +1041,9 @@ public:
+         if (!IOService::start(provider))
+             return false;
+ 
++        gBt.hostPending = static_cast<uint8_t *>(IOMallocZeroData(kHostPendingMax));
++        if (!gBt.hostPending)
++            return false;
+         gLogRing = static_cast<char *>(IOMallocData(kLogRingBytes));
+         gLogLock = IOSimpleLockAlloc();
+         gHciRing = static_cast<char *>(IOMallocData(kHciRingBytes));
+@@ -978,6 +1054,13 @@ public:
+         sysctl_register_oid(&sysctl__debug_x1e_bt_stats);
+         sysctl_register_oid(&sysctl__debug_x1e_bt_vsc_rule);
+         sysctl_register_oid(&sysctl__debug_x1e_bt_trace_data);
++        sysctl_register_oid(&sysctl__debug_x1e_bt_sleep_mode);
++        sysctl_register_oid(&sysctl__debug_x1e_bt_sleep_stats);
++
++        uint32_t btSleepMode = 0u;
++        if (PE_parse_boot_argn("x1e-bt-sleep-mode", &btSleepMode, sizeof(btSleepMode)) && btSleepMode <= 2u) {
++            __atomic_store_n(&gBt.sleepMode, btSleepMode, __ATOMIC_RELEASE);
++        }
+ 
+         PE_parse_boot_argn("x1e-bt", &gBt.mode, sizeof(gBt.mode));
+         PE_parse_boot_argn("x1e-bt-baud", &gBt.targetBaud, sizeof(gBt.targetBaud));
+@@ -1006,8 +1089,83 @@ public:
+         else
+             x1ebt_log("failed to start worker thread\n");
+ 
++        const IOReturn pmRc = x1epower::join(this);
++        x1ebt_log("IOPower tree join -> %#x (sleep-mode=%u)\n",
++                  pmRc, __atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE));
+         return true;
+     }
++
++    void stop(IOService *provider) override
++    {
++        PMstop();
++        IOService::stop(provider);
++    }
++
++    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override
++    {
++        (void)whatDevice;
++        if (__atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE) == 0u || gBt.mode < 4u)
++            return kIOPMAckImplied;
++
++        if (powerStateOrdinal == x1epower::kOff) {
++            if (__atomic_load_n(&gBt.suspended, __ATOMIC_ACQUIRE) != 0u)
++                return kIOPMAckImplied;
++            const uint64_t t0 = btNowMs(nullptr);
++            __atomic_store_n(&gBt.parkReq, 1u, __ATOMIC_RELEASE);
++            if (!__atomic_exchange_n(&gBt.workerPending, 1u, __ATOMIC_ACQ_REL))
++                thread_wakeup(reinterpret_cast<event_t>(&gBt.workerPending));
++            for (uint32_t w = 0u; w < 300u; w += 5u) {
++                if (__atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) != 0u)
++                    break;
++                IOSleep(5);
++            }
++            if (gBt.irqAttached) {
++                (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
++            }
++            const uint32_t smode = __atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE);
++            if (smode >= 2u && gBt.uart.initialized &&
++                __atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) != 0u) {
++                uint32_t v2 = 0u, cbcr = 0u;
++                const int clkRc = x1e_geni_uart_suspend_clocks(&gBt.uart, &v2, &cbcr);
++                __atomic_store_n(&gBt.vote2Sleep, v2, __ATOMIC_RELAXED);
++                __atomic_store_n(&gBt.cbcrS6Sleep, cbcr, __ATOMIC_RELAXED);
++                __atomic_store_n(&gBt.lastClkErr, clkRc, __ATOMIC_RELAXED);
++                if (clkRc == 0)
++                    __atomic_store_n(&gBt.clkGated, 1u, __ATOMIC_RELEASE);
++            }
++            __atomic_store_n(&gBt.suspended, 1u, __ATOMIC_RELEASE);
++            __atomic_add_fetch(&gBt.sleepOk, 1ULL, __ATOMIC_RELAXED);
++            __atomic_store_n(&gBt.lastSleepMs, btNowMs(nullptr) - t0, __ATOMIC_RELEASE);
++            x1epower::markQuiesced(x1epower::kQuiesceBt, true);
++            x1ebt_log("setPowerState(kOff): done in %llu ms (parked=%u clk_gated=%u cbcr_s6=%#x)\n",
++                      static_cast<unsigned long long>(__atomic_load_n(&gBt.lastSleepMs, __ATOMIC_RELAXED)),
++                      __atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE),
++                      __atomic_load_n(&gBt.clkGated, __ATOMIC_ACQUIRE),
++                      __atomic_load_n(&gBt.cbcrS6Sleep, __ATOMIC_RELAXED));
++            return kIOPMAckImplied;
++        }
++
++        if (__atomic_load_n(&gBt.suspended, __ATOMIC_ACQUIRE) == 0u)
++            return kIOPMAckImplied;
++        const uint64_t t0 = btNowMs(nullptr);
++        x1epower::markQuiesced(x1epower::kQuiesceBt, false);
++        if (__atomic_load_n(&gBt.clkGated, __ATOMIC_ACQUIRE) != 0u) {
++            const int clkRc = x1e_geni_uart_resume_clocks(&gBt.uart);
++            __atomic_store_n(&gBt.lastClkErr, clkRc, __ATOMIC_RELAXED);
++            __atomic_store_n(&gBt.clkGated, 0u, __ATOMIC_RELEASE);
++        }
++        if (gBt.irqAttached) {
++            (void)armcpu_spi_set_enabled(X1E_UART14_INTID, true);
++        }
++        __atomic_store_n(&gBt.parkReq, 0u, __ATOMIC_RELEASE);
++        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.parkReq)));
++        __atomic_store_n(&gBt.suspended, 0u, __ATOMIC_RELEASE);
++        __atomic_add_fetch(&gBt.wakeOk, 1ULL, __ATOMIC_RELAXED);
++        __atomic_store_n(&gBt.lastWakeMs, btNowMs(nullptr) - t0, __ATOMIC_RELEASE);
++        x1ebt_log("setPowerState(kOn): done in %llu ms\n",
++                  static_cast<unsigned long long>(__atomic_load_n(&gBt.lastWakeMs, __ATOMIC_RELAXED)));
++        return kIOPMAckImplied;
++    }
+ };
+ 
+ OSDefineMetaClassAndStructors(X1EBluetooth, IOService)
+diff --git a/tools/stage1-kc/native-bt/X1EGeniUart.c b/tools/stage1-kc/native-bt/X1EGeniUart.c
+index c9691f2..9140749 100644
+--- a/tools/stage1-kc/native-bt/X1EGeniUart.c
++++ b/tools/stage1-kc/native-bt/X1EGeniUart.c
+@@ -152,6 +152,56 @@ int x1e_geni_uart_enable_clocks(struct x1e_geni_uart *u)
+     return e;
+ }
+ 
++int x1e_geni_uart_suspend_clocks(struct x1e_geni_uart *u, uint32_t *vote2_out, uint32_t *cbcr_s6_out)
++{
++    if (!u || !u->io.rd_gcc || !u->io.wr_gcc || !u->io.rd_se || !u->io.wr_se || !u->io.delay_us)
++        return -EINVAL;
++
++    /* 先置手动 RFR not-ready 告知 WCN7850 主机即将休眠，再有序取消 SE6 TX/RX 引擎 */
++    wr_se(u, X1E_UART_MANUAL_RFR, UART_MANUAL_RFR_EN | UART_RFR_NOT_READY);
++    (void)stop_tx(u);
++    (void)stop_rx(u);
++
++    /* 仅撤销 SE6 独占时钟 X1E_GCC_WRAP1_S6 (bit 28)，严禁动共享的 WRAP1_CORE/AHB 防止影响 QUP1 SE0 触摸屏 */
++    uint32_t vote = rd_gcc(u, X1E_GCC_VOTE2);
++    if (vote & X1E_GCC_WRAP1_S6) {
++        vote &= ~X1E_GCC_WRAP1_S6;
++        wr_gcc(u, X1E_GCC_VOTE2, vote);
++    }
++
++    uint32_t cbcr = 0u;
++    for (unsigned i = 0; i < 1000u; i++) {
++        cbcr = rd_gcc(u, X1E_GCC_CBCR_S6);
++        if (cbcr == 0xFFFFFFFFu || (cbcr & (1u << 31)))
++            break;
++        u->io.delay_us(u->io.ctx, 1);
++    }
++    if (vote2_out)
++        *vote2_out = rd_gcc(u, X1E_GCC_VOTE2);
++    if (cbcr_s6_out)
++        *cbcr_s6_out = cbcr;
++    return 0;
++}
++
++int x1e_geni_uart_resume_clocks(struct x1e_geni_uart *u)
++{
++    if (!u || !u->io.rd_gcc || !u->io.wr_gcc || !u->io.rd_se || !u->io.wr_se || !u->io.delay_us)
++        return -EINVAL;
++
++    int e = x1e_geni_uart_enable_clocks(u);
++    if (e)
++        return e;
++    if (u->baud != 0u) {
++        e = x1e_geni_uart_set_baud(u, u->baud);
++        if (e)
++            return e;
++    }
++    x1e_geni_uart_set_flow(u, true);
++    if (!u->rx_running)
++        start_rx(u);
++    return 0;
++}
++
+ static int select_rcg_for_baud(uint32_t baud, uint32_t osr, uint32_t *m_out, uint32_t *n_out, uint32_t *clk_div_out)
+ {
+     // Source is P_GCC_GPLL0_OUT_EVEN (300 MHz, parent_map src=6, hid_div=1).
+diff --git a/tools/stage1-kc/native-bt/X1EGeniUart.h b/tools/stage1-kc/native-bt/X1EGeniUart.h
+index 3515bf0..e604bb6 100644
+--- a/tools/stage1-kc/native-bt/X1EGeniUart.h
++++ b/tools/stage1-kc/native-bt/X1EGeniUart.h
+@@ -144,6 +144,8 @@ struct x1e_geni_uart {
+ void x1e_geni_uart_trace_reset(struct x1e_geni_uart *u, bool enable);
+ 
+ int x1e_geni_uart_enable_clocks(struct x1e_geni_uart *u);
++int x1e_geni_uart_suspend_clocks(struct x1e_geni_uart *u, uint32_t *vote2_out, uint32_t *cbcr_s6_out);
++int x1e_geni_uart_resume_clocks(struct x1e_geni_uart *u);
+ int x1e_geni_uart_set_baud(struct x1e_geni_uart *u, uint32_t baud);
+ int x1e_geni_uart_init(struct x1e_geni_uart *u, const struct x1e_geni_uart_io *io,
+                        uint32_t qup_hw_ver, uint32_t initial_baud);
+diff --git a/tools/stage1-kc/native-display/MedionRest.h b/tools/stage1-kc/native-display/MedionRest.h
+new file mode 100644
+index 0000000..75a21a8
+--- /dev/null
++++ b/tools/stage1-kc/native-display/MedionRest.h
+@@ -0,0 +1,764 @@
++// Medion: what else rests during sleep. Every part has its own switch and is off by default.
++//   debug.medion_panel  1 = screen electronics lose their 3.3 V while the screen is off, 2 = also the backlight driver
++//   debug.medion_clocks 1/2 = unused UFS/USB4 blocks off, + tunnels    debug.medion_dispcc 1/2 = display clocks
++//   debug.medion_sound  1/2 = amplifiers off, + clocks                 debug.medion_adsp   1 = tell the sound processor
++//   debug.medion_ec     1 = tell the board controller
++//   debug.medion_now    try parts while awake: 1 clocks, 2 sound, 4 sound processor, 8 board controller; 0 = all back
++// Based on the Yoga Slim 7x work in Snapdragon-Hackintosh (MIT). No code here touches GPIO 70: that is the Yoga's screen supply.
++#pragma once
++
++static volatile uint32_t gMedionPanelPower = 0u, gMedionClocks = 0u, gMedionDispcc = 0u, gMedionSound = 0u, gMedionAdsp = 0u, gMedionEc = 0u;
++static volatile uint32_t gMedionNow = 0u;
++
++static constexpr uint32_t kX1EElOn3Ppid = 0x38Bu;       // PMC8380 no. 3, gpio4: enables the Medion's backlight driver (device tree: edp_bl_en)
++struct X1EElOn3Info {
++    bool ok;
++    int32_t apid;
++    uint32_t owner;
++    uint8_t type;
++    uint8_t subtype;
++    uint8_t mode;
++    uint8_t digOutSrc;
++    uint8_t enCtl;
++};
++
++static bool x1eEdpSpmiWaitDone(volatile uint32_t *statusReg, uint32_t maxSpins)
++{
++    for (uint32_t i = 0u; i < maxSpins; ++i) {
++        const uint32_t st = statusReg[0];
++        if (st & 1u)
++            return (st & 0xEu) == 0u;
++    }
++    return false;
++}
++
++static bool x1eEdpSpmiFindApid(uint32_t ppid, int32_t *apidOut, uint32_t *ownerOut)
++{
++    if (apidOut) *apidOut = -1;
++    if (ownerOut) *ownerOut = 0xFFu;
++    IODeviceMemory *mCore = IODeviceMemory::withRange(kX1ESpmiCorePhys, 0x3000ULL);
++    IODeviceMemory *mCnfg = IODeviceMemory::withRange(kX1ESpmiCnfgPhys, 0x4000ULL);
++    if (!mCore || !mCnfg) {
++        if (mCore) mCore->release();
++        if (mCnfg) mCnfg->release();
++        return false;
++    }
++    IOMemoryMap *mmCore = mCore->map(kIOMapAnywhere | kIOMapInhibitCache);
++    IOMemoryMap *mmCnfg = mCnfg->map(kIOMapAnywhere | kIOMapInhibitCache);
++    mCore->release();
++    mCnfg->release();
++    if (!mmCore || !mmCnfg) {
++        if (mmCore) mmCore->release();
++        if (mmCnfg) mmCnfg->release();
++        return false;
++    }
++    volatile uint32_t *core = reinterpret_cast<volatile uint32_t *>(mmCore->getVirtualAddress());
++    volatile uint32_t *cnfg = reinterpret_cast<volatile uint32_t *>(mmCnfg->getVirtualAddress());
++    const uint32_t ver = core[0];
++    const uint32_t cnt = core[1] & 0x7FFu;
++    int32_t found = -1;
++    uint32_t bestOwner = 8u;
++    if ((ver >> 28) == 7u && cnt != 0u && cnt <= 1024u) {
++        for (uint32_t i = 0u; i < cnt; ++i) {
++            const uint32_t map = core[(0x2000u >> 2) + i];
++            if (map == 0u || ((map >> 8) & 0xFFFu) != ppid)
++                continue;
++            const uint32_t owner = cnfg[i] & 7u;
++            if (found < 0 || (owner == 0u && bestOwner != 0u)) {
++                found = static_cast<int32_t>(i);
++                bestOwner = owner;
++            }
++        }
++    }
++    mmCnfg->release();
++    mmCore->release();
++    if (found < 0)
++        return false;
++    if (apidOut) *apidOut = found;
++    if (ownerOut) *ownerOut = bestOwner;
++    return true;
++}
++
++static int x1eEdpSpmiReadReg(int32_t apid, uint8_t reg, uint8_t *valOut)
++{
++    if (apid < 0 || apid >= 1024 || !valOut) return EINVAL;
++    const uint64_t chPhys = kX1ESpmiObsvPhys + 0x20ULL * static_cast<uint64_t>(apid);
++    const uint64_t pagePhys = chPhys & ~0xFFFULL;
++    const uint32_t pageOff = static_cast<uint32_t>(chPhys & 0xFFFULL);
++    IODeviceMemory *m = IODeviceMemory::withRange(pagePhys, 0x1000ULL);
++    if (!m) return ENOMEM;
++    IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
++    m->release();
++    if (!mm) return ENOMEM;
++    volatile uint32_t *ch = reinterpret_cast<volatile uint32_t *>(mm->getVirtualAddress() + pageOff);
++    (void)x1eEdpSpmiWaitDone(&ch[2], 2000u);
++    // SPMI v7 PMIC_ARB_OP_EXT_READL = 1, bc = 0 (1 byte)
++    ch[0] = (1u << 27) | (static_cast<uint32_t>(reg) << 4);
++    __asm__ volatile("dsb sy" ::: "memory");
++    const bool ok = x1eEdpSpmiWaitDone(&ch[2], 50000u);
++    if (ok)
++        *valOut = static_cast<uint8_t>(ch[6] & 0xFFu);
++    mm->release();
++    return ok ? 0 : EIO;
++}
++
++static int x1eEdpSpmiWriteReg(int32_t apid, uint8_t reg, uint8_t val)
++{
++    if (apid < 0 || apid >= 1024) return EINVAL;
++    // SPMI v7 PMIC_ARB_CHANNEL_RW 步长 0x1000/APID (天然 4 KiB 页对齐)
++    const uint64_t chPhys = kX1ESpmiChnlsPhys + 0x1000ULL * static_cast<uint64_t>(apid);
++    IODeviceMemory *m = IODeviceMemory::withRange(chPhys, 0x1000ULL);
++    if (!m) return ENOMEM;
++    IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
++    m->release();
++    if (!mm) return ENOMEM;
++    volatile uint32_t *ch = reinterpret_cast<volatile uint32_t *>(mm->getVirtualAddress());
++    (void)x1eEdpSpmiWaitDone(&ch[2], 2000u);
++    ch[4] = static_cast<uint32_t>(val); // PMIC_ARB_WDATA0 (+0x10)
++    __asm__ volatile("dsb sy" ::: "memory");
++    // SPMI v7 PMIC_ARB_OP_EXT_WRITEL = 0, bc = 0 (1 byte)
++    ch[0] = (static_cast<uint32_t>(reg) << 4);
++    __asm__ volatile("dsb sy" ::: "memory");
++    const bool ok = x1eEdpSpmiWaitDone(&ch[2], 50000u);
++    mm->release();
++    return ok ? 0 : EIO;
++}
++
++static bool x1eEdpProbeElOn3(X1EElOn3Info &info)
++{
++    memset(&info, 0, sizeof(info));
++    info.apid = -1;
++    info.owner = 0xFFu;
++    if (!x1eEdpSpmiFindApid(kX1EElOn3Ppid, &info.apid, &info.owner))
++        return false;
++    if (x1eEdpSpmiReadReg(info.apid, 0x04u, &info.type) != 0 ||
++        x1eEdpSpmiReadReg(info.apid, 0x05u, &info.subtype) != 0 ||
++        x1eEdpSpmiReadReg(info.apid, 0x40u, &info.mode) != 0 ||
++        x1eEdpSpmiReadReg(info.apid, 0x44u, &info.digOutSrc) != 0 ||
++        x1eEdpSpmiReadReg(info.apid, 0x46u, &info.enCtl) != 0) {
++        return false;
++    }
++    info.ok = true;
++    return true;
++}
++
++static int x1eEdpSetElOn3(bool high)
++{
++    X1EElOn3Info info{};
++    if (!x1eEdpProbeElOn3(info))
++        return ENODEV;
++    // 5 重硬件安全校验：必须属于 APPS EE=0、TYPE=GPIO(0x10)、LV/MV 子类型、数字输出模式
++    if (info.owner != 0u ||
++        info.type != 0x10u ||
++        info.subtype < 0x10u || info.subtype > 0x15u ||
++        (info.mode & 0x3u) != 1u) {
++        return EPERM;
++    }
++    const uint8_t next = high ? static_cast<uint8_t>(info.digOutSrc | 0x80u)
++                              : static_cast<uint8_t>(info.digOutSrc & ~0x80u);
++    const int rc = x1eEdpSpmiWriteReg(info.apid, 0x44u, next);
++    if (rc != 0)
++        return rc;
++    uint8_t rb = 0u;
++    if (x1eEdpSpmiReadReg(info.apid, 0x44u, &rb) != 0 || ((rb & 0x80u) != (next & 0x80u)))
++        return EIO;
++    return 0;
++}
++
++struct X1EEdpHwCtx {
++    volatile uint8_t *dp;
++    volatile uint8_t *phy;
++};
++
++static uint32_t x1eEdpDpRd32(void *ctx, uint32_t off)
++{
++    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
++    return x1e_edp_aux::rd32(c->dp, off);
++}
++static void x1eEdpDpWr32(void *ctx, uint32_t off, uint32_t val)
++{
++    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
++    x1e_edp_aux::wr32(c->dp, off, val);
++}
++static uint32_t x1eEdpPhyRd32(void *ctx, uint32_t off)
++{
++    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
++    return c->phy ? x1e_edp_aux::rd32(c->phy, off) : 0u;
++}
++static void x1eEdpPhyWr32(void *ctx, uint32_t off, uint32_t val)
++{
++    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
++    if (c->phy) x1e_edp_aux::wr32(c->phy, off, val);
++}
++static int x1eEdpDpcdRd(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len)
++{
++    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
++    return x1e_edp_aux::dpcdRead(c->dp, addr, buf, len, x1eAuxDelayUs).rc;
++}
++static int x1eEdpDpcdWr(void *ctx, uint32_t addr, const uint8_t *buf, uint32_t len)
++{
++    auto *c = static_cast<X1EEdpHwCtx *>(ctx);
++    return x1e_edp_aux::dpcdWrite(c->dp, addr, buf, len, x1eAuxDelayUs).rc;
++}
++static void x1eEdpDelayUsCtx(void *, uint32_t us) { IODelay(us); }
++
++static bool x1eEdpMapPair(IOMemoryMap **dpMapOut, IOMemoryMap **phyMapOut, X1EEdpHwCtx &ctx)
++{
++    *dpMapOut = nullptr;
++    *phyMapOut = nullptr;
++    ctx.dp = nullptr;
++    ctx.phy = nullptr;
++    IODeviceMemory *dpMem = IODeviceMemory::withRange(x1e_edp_link::kEdpCtrlPhysBase, x1e_edp_link::kEdpCtrlPhysSize);
++    if (!dpMem) return false;
++    *dpMapOut = dpMem->map(kIOMapAnywhere | kIOMapInhibitCache);
++    dpMem->release();
++    if (!*dpMapOut) return false;
++    ctx.dp = reinterpret_cast<volatile uint8_t *>((*dpMapOut)->getVirtualAddress());
++
++    if (IODeviceMemory *phyMem = IODeviceMemory::withRange(x1e_edp_link::kEdpPhyPhysBase, x1e_edp_link::kEdpPhyPhysSize)) {
++        *phyMapOut = phyMem->map(kIOMapAnywhere | kIOMapInhibitCache);
++        phyMem->release();
++        if (*phyMapOut)
++            ctx.phy = reinterpret_cast<volatile uint8_t *>((*phyMapOut)->getVirtualAddress());
++    }
++    return true;
++}
++
++static uint32_t x1eGccRd32(void *ctx, uint32_t off)
++{
++    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(ctx);
++    uint32_t v = base[off / 4u];
++    __asm__ volatile("dsb sy" ::: "memory");
++    return v;
++}
++
++static void x1eGccWr32(void *ctx, uint32_t off, uint32_t val)
++{
++    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(ctx);
++    base[off / 4u] = val;
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void x1eGccDelayUs(void *, uint32_t us) { IODelay(us); }
++
++struct X1ECxsdSleepSnap {
++    bool valid;
++    uint32_t gccPcieMask; // bit0..8: p3,p3p,p4,p4p,p5,p5p,p6a,p6b,p6p
++    uint32_t gpuGx, gpuCx, gpuAhb, gpuGmu, gpuSmmu;
++    uint32_t dispGdsc, dispInt2, dispMdp, dispAhb, dispNgAhb;
++};
++static X1ECxsdSleepSnap gX1ECxsdSnap = {};
++
++static void x1eCaptureCxsdSnap(X1ECxsdSleepSnap &out, const void *gccBaseOpt)
++{
++    memset(&out, 0, sizeof(out));
++    auto probeGcc = [&](volatile uint32_t *gb) {
++        static constexpr uint32_t kPcieOffs[9] = {
++            0x58004u, 0x3E000u, 0x6B004u, 0x6C000u, 0x2F004u, 0x30000u, 0x31004u, 0x8D004u, 0x8E000u
++        };
++        uint32_t m = 0u;
++        for (uint32_t i = 0u; i < 9u; ++i) {
++            uint32_t cfg = gb[(kPcieOffs[i] + 4u) / 4u];
++            if ((cfg & (1u << 16)) != 0u)
++                m |= (1u << i);
++        }
++        out.gccPcieMask = m;
++    };
++    if (gccBaseOpt) {
++        probeGcc(reinterpret_cast<volatile uint32_t *>(const_cast<void *>(gccBaseOpt)));
++    } else if (IODeviceMemory *gm = IODeviceMemory::withRange(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize)) {
++        if (IOMemoryMap *gmm = gm->map(kIOMapAnywhere | kIOMapInhibitCache)) {
++            probeGcc(reinterpret_cast<volatile uint32_t *>(gmm->getVirtualAddress()));
++            gmm->release();
++        }
++        gm->release();
++    }
++    if (IODeviceMemory *um = IODeviceMemory::withRange(0x03D90000ULL, 0xA000ULL)) {
++        if (IOMemoryMap *umm = um->map(kIOMapAnywhere | kIOMapInhibitCache)) {
++            volatile uint32_t *u = reinterpret_cast<volatile uint32_t *>(umm->getVirtualAddress());
++            out.gpuGx   = u[0x905Cu / 4u];
++            out.gpuCx   = u[0x9108u / 4u];
++            out.gpuAhb  = u[0x911Cu / 4u];
++            out.gpuGmu  = u[0x913Cu / 4u];
++            out.gpuSmmu = u[0x7000u / 4u];
++            umm->release();
++        }
++        um->release();
++    }
++    if (IODeviceMemory *dm = IODeviceMemory::withRange(0x0AF00000ULL, 0x10000ULL)) {
++        if (IOMemoryMap *dmm = dm->map(kIOMapAnywhere | kIOMapInhibitCache)) {
++            volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(dmm->getVirtualAddress());
++            out.dispGdsc  = d[0x9000u / 4u];
++            out.dispInt2  = d[0xB000u / 4u];
++            out.dispMdp   = d[0x800Cu / 4u];
++            out.dispAhb   = d[0x80A8u / 4u];
++            out.dispNgAhb = d[0xC004u / 4u];
++            dmm->release();
++        }
++        dm->release();
++    }
++    out.valid = true;
++}
++
++static bool gX1EDispccSavedValid = false;
++static uint32_t gX1EDispccSavedGdsc = 0u;
++static uint32_t gX1EDispccSavedMdp = 0u;
++static uint32_t gX1EDispccSavedAhb = 0u;
++
++static void x1eDispccEnterSleep()
++{
++    const uint32_t mode = __atomic_load_n(&gMedionDispcc, __ATOMIC_ACQUIRE);
++    if (mode == 0u || gX1EDispccSavedValid)
++        return;
++    IODeviceMemory *dm = IODeviceMemory::withRange(0x0AF00000ULL, 0x10000ULL);
++    if (!dm) return;
++    IOMemoryMap *dmm = dm->map(kIOMapAnywhere | kIOMapInhibitCache);
++    dm->release();
++    if (!dmm) return;
++    volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(dmm->getVirtualAddress());
++    gX1EDispccSavedGdsc = d[0x9000u / 4u];
++    gX1EDispccSavedMdp  = d[0x800Cu / 4u];
++    gX1EDispccSavedAhb  = d[0x80A8u / 4u];
++    if (mode >= 2u) {
++        if ((gX1EDispccSavedMdp & 1u) != 0u) d[0x800Cu / 4u] = gX1EDispccSavedMdp & ~1u;
++        if ((gX1EDispccSavedAhb & 1u) != 0u) d[0x80A8u / 4u] = gX1EDispccSavedAhb & ~1u;
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++    // 置 MDSS_GDSC HW_CTRL (bit 1)，保留 RETAIN_FF，允许硬件随 MMCX/CX 塌陷
++    d[0x9000u / 4u] = gX1EDispccSavedGdsc | (1u << 1);
++    __asm__ volatile("dsb sy" ::: "memory");
++    gX1EDispccSavedValid = true;
++    dmm->release();
++    IOLog("[x1e-dispcc] PreSleep(mode=%u) gdsc=%#x mdp=%#x ahb=%#x\n",
++          mode, gX1EDispccSavedGdsc, gX1EDispccSavedMdp, gX1EDispccSavedAhb);
++}
++
++static void x1eDispccExitSleep()
++{
++    if (!gX1EDispccSavedValid)
++        return;
++    IODeviceMemory *dm = IODeviceMemory::withRange(0x0AF00000ULL, 0x10000ULL);
++    if (!dm) return;
++    IOMemoryMap *dmm = dm->map(kIOMapAnywhere | kIOMapInhibitCache);
++    dm->release();
++    if (!dmm) return;
++    volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(dmm->getVirtualAddress());
++    d[0x9000u / 4u] = gX1EDispccSavedGdsc;
++    __asm__ volatile("dsb sy" ::: "memory");
++    for (uint32_t t = 0u; t < 200u; ++t) {
++        if ((d[0x9000u / 4u] & (1u << 31)) != 0u) break;
++        IODelay(10);
++    }
++    if ((gX1EDispccSavedAhb & 1u) != 0u) d[0x80A8u / 4u] = gX1EDispccSavedAhb | 1u;
++    if ((gX1EDispccSavedMdp & 1u) != 0u) d[0x800Cu / 4u] = gX1EDispccSavedMdp | 1u;
++    __asm__ volatile("dsb sy" ::: "memory");
++    for (uint32_t t = 0u; t < 200u; ++t) {
++        if ((d[0x800Cu / 4u] & (1u << 31)) == 0u) break;
++        IODelay(5);
++    }
++    gX1EDispccSavedValid = false;
++    dmm->release();
++    IOLog("[x1e-dispcc] PostWake restored gdsc=%#x\n", gX1EDispccSavedGdsc);
++}
++
++/* 对齐 Windows qcpep8380.sys：向 ADSP 发送 24B MODERN_STANDBY_STATE (1=进深睡, 0=唤醒) */
++static void x1eAdspPwrLmtsSetStandby(bool enter)
++{
++    if (!gX1EBattLock)
++        return;
++    struct __attribute__((packed)) PwrLmtsMsg {
++        uint32_t size;
++        uint32_t type;
++        uint32_t count;
++        uint32_t state;
++        uint32_t reserved[2];
++    };
++    static_assert(sizeof(PwrLmtsMsg) == 24u, "PwrLmtsMsg must be 24 bytes");
++    const PwrLmtsMsg msg = { 24u, 1u, 1u, enter ? 1u : 0u, { 0u, 0u } };
++
++    IOLockLock(gX1EBattLock);
++    bool sent = false;
++    if (gX1EBattRunning && gX1EPwrLmtsChan && __atomic_load_n(&gX1EPwrLmtsUp, __ATOMIC_ACQUIRE)) {
++        for (int tries = 0; tries < 4 && !sent; ++tries) {
++            int rc = qcom_glink_send(&gX1EGlink, gX1EPwrLmtsChan, &msg, sizeof(msg));
++            if (rc == QcomGlinkOk) {
++                sent = true;
++                for (int p = 0; p < 8; ++p) {
++                    if (qcom_glink_poll(&gX1EGlink) <= 0) break;
++                }
++                break;
++            }
++            for (int p = 0; p < 8; ++p) {
++                if (qcom_glink_poll(&gX1EGlink) <= 0) break;
++            }
++            IODelay(2000);
++        }
++    }
++    IOLockUnlock(gX1EBattLock);
++
++    if (sent) {
++        IOLog("[x1e-adsp-pld] sent MODERN_STANDBY_STATE=%u OK\n", enter ? 1u : 0u);
++    } else {
++        IOLog("[x1e-adsp-pld] skip/fail MODERN_STANDBY_STATE=%u (up=%d running=%d)\n",
++              enter ? 1u : 0u, __atomic_load_n(&gX1EPwrLmtsUp, __ATOMIC_ACQUIRE) ? 1 : 0, gX1EBattRunning ? 1 : 0);
++    }
++}
++
++namespace x1e_adsp_pas {
++// ---- R3-2: ADSP SMP2P outbound "sleepstate" (bit 12: 0x1000=醒, 0x0000=睡) ----
++static inline int findOutEntryLocked(const volatile uint32_t *outW, const char *name)
++{
++    if (!outW || !name || outW[0] != QCOM_SMP2P_MAGIC)
++        return -1;
++    const uint32_t valid = outW[3] >> 16;
++    for (uint32_t i = 0; i < valid && i < QCOM_SMP2P_MAX_ENTRIES; ++i) {
++        const volatile uint32_t *ent = &outW[5u + 5u * i];
++        bool match = true;
++        for (unsigned j = 0; j < 16u; ++j) {
++            const char c = static_cast<char>(ent[j / 4u] >> (8u * (j % 4u)));
++            if (c != name[j]) { match = false; break; }
++            if (!c) break;
++        }
++        if (match)
++            return static_cast<int>(i);
++    }
++    return -1;
++}
++
++/* 写入 ADSP SMP2P "sleepstate" (bit 12): awake=true -> 0x1000, awake=false -> 0x0000 */
++static inline int setSmp2pSleepState(bool awake, int32_t *outIdx, uint32_t *outVal)
++{
++    if (outIdx) *outIdx = -1;
++    if (outVal) *outVal = 0u;
++    if (!mapBaseWindows())
++        return -ENODEV;
++    QcomSmem smem = { gSmemW.va, kSmemSize };
++    QcomSmemPartition part{};
++    if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, kRemotePid, &part) != 0)
++        return -ENOENT;
++    volatile uint8_t *outItem = findSmemItem(&smem, &part, kItemOut, nullptr);
++    if (!outItem)
++        return -ENOENT;
++    volatile uint32_t *outW = reinterpret_cast<volatile uint32_t *>(outItem);
++    if (outW[0] != QCOM_SMP2P_MAGIC)
++        return -EIO;
++
++    QcomSmp2p p2p{};
++    p2p.out = outW;
++    p2p.local_pid = 0;
++    p2p.remote_pid = kRemotePid;
++
++    int idx = findOutEntryLocked(outW, "sleepstate");
++    bool added = false;
++    if (idx < 0) {
++        idx = qcom_smp2p_add_entry(&p2p, "sleepstate");
++        if (idx < 0)
++            return -ENOSPC;
++        added = true;
++    }
++    const uint32_t want = awake ? 0x1000u : 0x0000u;
++    const int chg = qcom_smp2p_update(&p2p, idx, 0xFFFFFFFFu, want);
++    if (added || chg)
++        kickSmp2p();
++    if (outIdx) *outIdx = idx;
++    if (outVal) *outVal = qcom_smp2p_out_value(&p2p, idx);
++    return 0;
++}
++}
++
++// ---- screen supply: TLMM GPIO 54, active high ----
++static constexpr uint64_t kMedionPanelGpio = 0x0F100000ULL + 54ULL * 0x1000ULL;
++static x1e_edp_link::EdpSnapshot gMedionSnap;
++static uint8_t gMedionDpcd300[12], gMedionDpcd720[4];
++static bool gMedionHas720 = false;
++static uint32_t gMedionPanelIsOff = 0u, gMedionLightIsOff = 0u;
++static uint64_t gMedionPanelOffMs = 0u;
++
++static uint64_t medionMs() { uint64_t a = 0, n = 0; clock_get_uptime(&a); absolutetime_to_nanoseconds(a, &n); return n / 1000000ULL; }
++
++static int medionPanelSupply(bool on)
++{
++    IODeviceMemory *m = IODeviceMemory::withRange(kMedionPanelGpio, 0x1000ULL);
++    IOMemoryMap *mm = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (m) m->release();
++    if (!mm) return ENOMEM;
++    volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(mm->getVirtualAddress());
++    const uint32_t cfg = r[0], io = r[1];
++    int rc = 0;
++    // plain GPIO, output, and it must be high when we want to take it away: otherwise this is not the pin we think it is
++    if ((cfg & (0xFu << 2)) != 0u || (cfg & (1u << 9)) == 0u || (!on && (io & 2u) == 0u)) rc = EPERM;
++    else { r[1] = on ? (io | 2u) : (io & ~2u); __asm__ volatile("dsb sy" ::: "memory"); }
++    if (rc) IOLog("[medion-rest] screen supply pin looks wrong (cfg %#x io %#x), left alone\n", cfg, io);
++    mm->release();
++    return rc;
++}
++
++static bool medionEdp(IOMemoryMap **dp, IOMemoryMap **phy, X1EEdpHwCtx &ctx, x1e_edp_link::EdpOps &ops)
++{
++    if (!x1eEdpMapPair(dp, phy, ctx)) return false;
++    ops = { &ctx, x1eEdpDpRd32, x1eEdpDpWr32, x1eEdpPhyRd32, x1eEdpPhyWr32, x1eEdpDpcdRd, x1eEdpDpcdWr, x1eEdpDelayUsCtx };
++    return ctx.phy != nullptr;
++}
++
++// Backlight is dark and the picture signal has just stopped. The screen must always be told to rest then: left alone it shows noise.
++// mode 0 = rest command only, 1 = supply off too, 2 = also the backlight driver
++static void medionPanelOff(uint32_t mode)
++{
++    if (gMedionPanelIsOff || !gX1EEdpAuxLock) return;
++    IOLockLock(gX1EEdpAuxLock);
++    IOMemoryMap *dp = nullptr, *phy = nullptr; X1EEdpHwCtx ctx = {}; x1e_edp_link::EdpOps ops = {};
++    int rc = EIO, d3 = -1, light = -1;
++    if (medionEdp(&dp, &phy, ctx, ops) && x1e_edp_link::captureSnapshot(ops, gMedionSnap)) {
++        if (x1eEdpDpcdRd(&ctx, 0x300u, gMedionDpcd300, 12u) != 0) bzero(gMedionDpcd300, sizeof(gMedionDpcd300));
++        if (!gMedionHas720) gMedionHas720 = x1eEdpDpcdRd(&ctx, 0x720u, gMedionDpcd720, 4u) == 0;       // as the firmware left it, before the first power cut
++        if (mode >= 2u) { light = x1eEdpSetElOn3(false); if (!light) gMedionLightIsOff = 1u; }
++        IOSleep(50);
++        d3 = x1e_edp_link::enterD3(ops);
++        IOSleep(10);
++        rc = mode ? medionPanelSupply(false) : -1;
++        if (rc == 0) { gMedionPanelIsOff = 1u; gMedionPanelOffMs = medionMs(); }
++    }
++    IOLog("[medion-rest] screen resting: mode %u supply rc %d (link %u Mbps x%u, rest command %d, backlight driver %d)\n", mode, rc, gMedionSnap.mbps, gMedionSnap.lanes, d3, light);
++    if (rc) gMedionPanelIsOff = 2u;       // link was put to rest or not, but the supply is still there: the way back is the same
++    if (phy) phy->release();
++    if (dp) dp->release();
++    IOLockUnlock(gX1EEdpAuxLock);
++}
++
++static void medionPanelOn()               // picture signal already runs again, backlight still dark
++{
++    if (!gMedionPanelIsOff || !gX1EEdpAuxLock) return;
++    IOLockLock(gX1EEdpAuxLock);
++    IOMemoryMap *dp = nullptr, *phy = nullptr; X1EEdpHwCtx ctx = {}; x1e_edp_link::EdpOps ops = {};
++    bool cold = gMedionPanelIsOff == 1u;                             // a second try always starts with a power cut
++    x1e_edp_link::EdpTrainReport rep = {}; rep.rc = -1;
++    bool ready = !cold;
++    const uint64_t t0 = medionMs();
++    if (medionEdp(&dp, &phy, ctx, ops)) for (int turn = 0; turn < 3 && rep.rc != 0; turn++) {
++        if (turn) cold = true;
++        if (cold) {
++            if (turn) { (void)medionPanelSupply(false); gMedionPanelOffMs = medionMs(); }
++            const uint64_t gone = medionMs() - gMedionPanelOffMs;
++            if (gone < 500u) IOSleep(static_cast<uint32_t>(500u - gone));
++            (void)medionPanelSupply(true);
++            IOSleep(80);
++            ready = false;
++            for (int i = 0; i < 45 && !ready; i++) {
++                uint8_t rev = 0u;
++                ready = (x1eEdpDpRd32(&ctx, 0x204u) & 0x40000000u) && x1eEdpDpcdRd(&ctx, 0u, &rev, 1u) == 0 && rev != 0u;
++                if (!ready) IOSleep(10);
++            }
++            x1eEdpDpWr32(&ctx, 0x208u, 0xFu);                         // plug/unplug notes from the power cut
++            if (gMedionDpcd300[0] | gMedionDpcd300[1] | gMedionDpcd300[2]) {
++                (void)x1eEdpDpcdWr(&ctx, 0x300u, gMedionDpcd300, 3u); (void)x1eEdpDpcdWr(&ctx, 0x303u, gMedionDpcd300 + 3, 9u);
++            }
++            if (gMedionHas720) (void)x1eEdpDpcdWr(&ctx, 0x720u, gMedionDpcd720, 2u);     // how the brightness is controlled
++        }
++        // full training every time (see dev-edit.py), a few goes before the next power cut
++        int goes = 0;
++        while (gMedionSnap.valid && goes < 4) {
++            goes++; rep = x1e_edp_link::exitD0AndRetrain(ops, gMedionSnap);
++            if (rep.rc == 0) break;
++            IOLog("[medion-rest] link training %d.%d failed: rc %d stage %u controller %#x\n", turn + 1, goes, rep.rc, rep.stage, rep.mainlinkReady);
++            IOSleep(20);
++        }
++        if (rep.rc == 0) {                                            // does the screen use the settings we sent? otherwise it shows noise
++            uint8_t c[2] = {}, assr = 0, st[4] = {}, er[8] = {};
++            const int r1 = x1eEdpDpcdRd(&ctx, 0x100u, c, 2u), r2 = x1eEdpDpcdRd(&ctx, 0x10Au, &assr, 1u);
++            (void)x1eEdpDpcdRd(&ctx, 0x210u, er, 8u); IOSleep(20);
++            (void)x1eEdpDpcdRd(&ctx, 0x210u, er, 8u); (void)x1eEdpDpcdRd(&ctx, 0x202u, st, 4u);
++            const bool same = r1 == 0 && r2 == 0 && c[0] == gMedionSnap.bwCode && c[1] == gMedionSnap.laneSet && (!gMedionSnap.hasEdpCfgSet || ((assr ^ gMedionSnap.edpCfgSet) & 1u) == 0u);
++            IOLog("[medion-rest] picture check %s: speed %02x/%02x lanes %02x/%02x descrambler %02x/%02x locked %02x.%02x.%02x sync %02x errors %02x%02x %02x%02x %02x%02x %02x%02x\n", same ? "ok" : "BAD",
++                  c[0], gMedionSnap.bwCode, c[1], gMedionSnap.laneSet, assr, gMedionSnap.edpCfgSet, st[0], st[1], st[2], st[3], er[1], er[0], er[3], er[2], er[5], er[4], er[7], er[6]);
++            if (!same) rep.rc = -80;
++        }
++        IOLog("[medion-rest] screen supply on, try %d: ready %d, link rc %d stage %u lanes %02x.%02x.%02x after %llu ms\n", turn + 1, ready ? 1 : 0, rep.rc, rep.stage,
++              rep.status[0], rep.status[1], rep.status[2], medionMs() - t0);
++        if (!gMedionSnap.valid) break;
++    }
++    IOLog("[medion-rest] screen brightness setup %02x %02x (known %d)\n", gMedionDpcd720[0], gMedionDpcd720[1], gMedionHas720 ? 1 : 0);
++    if (ctx.dp) { x1eEdpDpWr32(&ctx, 0x64Cu, 1u); IODelay(100); x1eEdpDpWr32(&ctx, 0x64Cu, 0u); }
++    IOSleep(60);                                                      // a few whole pictures before the light comes on
++    if (gMedionLightIsOff) { const int rc = x1eEdpSetElOn3(true); if (!rc) gMedionLightIsOff = 0u; else IOLog("[medion-rest] backlight driver did not come back: %d\n", rc); }
++    gMedionPanelIsOff = 0u;
++    if (phy) phy->release();
++    if (dp) dp->release();
++    IOLockUnlock(gX1EEdpAuxLock);
++}
++
++// ---- board controller: 0x00B94000 (Windows calls it I2C6 and counts from 1, Linux i2c5; 0x00B98000 is not ours and touching it is a panic), address 0x76, register 0x23: 1 = standby begins, 0 = ends (what Windows sends) ----
++static int medionEc(bool enter)
++{
++    IODeviceMemory *gm = IODeviceMemory::withRange(0x00100000ULL, 0xC0000ULL), *bm = IODeviceMemory::withRange(0x00B94000ULL, 0x4000ULL);
++    IOMemoryMap *g = gm ? gm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr, *b = bm ? bm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (gm) gm->release();
++    if (bm) bm->release();
++    int rc = -1; uint32_t st = 0, fw = 0, scl = 0, clk = 0, was = 0;
++    if (g && b) {
++        volatile uint32_t *c = reinterpret_cast<volatile uint32_t *>(g->getVirtualAddress());
++        volatile uint8_t *u = reinterpret_cast<volatile uint8_t *>(b->getVirtualAddress());
++        constexpr uint32_t kVote = (1u << 15) | (1u << 6) | (1u << 7);         // this bus and its register clocks
++        was = c[0x52020u / 4u];
++        c[0x52020u / 4u] = was | kVote; __asm__ volatile("dsb sy" ::: "memory"); IODelay(100);
++        clk = c[0x4262Cu / 4u];
++        // a register behind a stopped clock would hang the machine, so look at the clocks first
++        if ((clk | c[0x23000u / 4u] | c[0x23004u / 4u]) & (1u << 31)) rc = -2;
++        else {
++            using namespace x1e_yoga_ec;
++            fw = rd32(u, kGeniFwRev); scl = rd32(u, 0x278u);
++            if (((fw >> 8) & 0xFFu) != 3u || scl == 0u) rc = -3;               // not set up as this kind of bus by the firmware
++            else if (rd32(u, kGeniStatus) & kCmdActive) rc = -4;
++            else {
++                wr32(u, kMIrqClear, 0xFFFFFFFFu); wr32(u, kTxTransLen, 2u);
++                wr32(u, kMCmd0, kOpcodeWrite | (0x76u << 9)); wr32(u, kTxFifo, 0x23u | ((enter ? 1u : 0u) << 8));
++                for (int i = 0; i < 400; i++) { st = rd32(u, kMIrqStatus); if (st & 0x343Fu) break; IODelay(25); }
++                wr32(u, kMIrqClear, st);
++                rc = (st & 1u) && !(st & 0x340Eu) ? 0 : -5;
++                if (rc) { wr32(u, kMCmdCtrl, 4u); IODelay(500); wr32(u, kMIrqClear, 0xFFFFFFFFu); }
++            }
++        }
++        c[0x52020u / 4u] = was; __asm__ volatile("dsb sy" ::: "memory");
++    }
++    if (g) g->release();
++    if (b) b->release();
++    IOLog("[medion-rest] board controller standby %d: rc %d (bus %#x timing %#x clock %#x votes %#x answer %#x)\n", enter ? 1 : 0, rc, fw, scl, clk, was, st);
++    return rc;
++}
++
++static x1e_board_pwr::GdscSleepState gMedionGdsc;
++static void medionClocks(uint32_t mode, bool enter)
++{
++    IODeviceMemory *m = IODeviceMemory::withRange(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize);
++    IOMemoryMap *mm = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (m) m->release();
++    if (!mm) return;
++    x1e_board_pwr::MmioBus bus = { reinterpret_cast<void *>(mm->getVirtualAddress()), x1eGccRd32, x1eGccWr32, x1eGccDelayUs };
++    if (enter) {
++        x1e_board_pwr::gdscEnterSleep(bus, mode, gMedionGdsc);
++        IOLog("[medion-rest] blocks on before %#x, switched off %#x, no answer %#x\n", gMedionGdsc.activeMaskBefore, gMedionGdsc.collapsedMask, gMedionGdsc.timeoutMask);
++    } else if (gMedionGdsc.collapsedMask) x1e_board_pwr::gdscExitSleep(bus, gMedionGdsc);
++    mm->release();
++}
++
++// How often and how long each helper processor slept by its own count (19.2 MHz ticks in shared memory, only read)
++static size_t medionHelpers(char *buf, size_t cap)
++{
++    using namespace x1e_adsp_pas;
++    size_t pos = 0; buf[0] = 0;
++    if (!mapBaseWindows()) return 0;
++    QcomSmem smem = { gSmemW.va, kSmemSize };
++    static const struct { const char *n; uint16_t item, pid; } k[] = { { "adsp", 606, 2 }, { "adsp-island", 613, 2 }, { "cdsp", 607, 5 }, { "gpu", 609, 0 }, { "display", 610, 0 }, { "cpu", 631, 0 } };
++    for (const auto &e : k) {
++        volatile uint8_t *p = nullptr; uint32_t sz = 0;
++        QcomSmemPartition part{};
++        if (e.pid && qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, e.pid, &part) == 0) p = findSmemItem(&smem, &part, e.item, &sz);
++        QcomSmemPartition global{};
++        if (!p && qcom_smem_partition(&smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) == 0) p = findSmemItem(&smem, &global, e.item, &sz);
++        int n;
++        if (!p || sz < 32u) n = snprintf(buf + pos, cap - pos, "%s=none ", e.n);
++        else {
++            volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(p);
++            const uint64_t in = w[2] | (uint64_t(w[3]) << 32), out = w[4] | (uint64_t(w[5]) << 32), acc = w[6] | (uint64_t(w[7]) << 32);
++            n = snprintf(buf + pos, cap - pos, "%s=%u/%llums%s ", e.n, w[1], acc / 19200ULL, in > out ? "(asleep)" : "");
++        }
++        if (n < 0 || static_cast<size_t>(n) >= cap - pos) break;
++        pos += static_cast<size_t>(n);
++    }
++    return pos;
++}
++
++static void medionSnapText(char *b, size_t cap, const X1ECxsdSleepSnap &s)
++{
++    snprintf(b, cap, "pcie %#x gpu %#x/%#x/%#x display %#x/%#x mdp %#x ahb %#x", s.gccPcieMask, s.gpuGx, s.gpuCx, s.gpuGmu, s.dispGdsc, s.dispInt2, s.dispMdp, s.dispAhb);
++}
++
++static void medionParts(uint32_t clocks, uint32_t sound, uint32_t adsp)
++{
++    if (clocks) medionClocks(clocks, true);
++    if (sound) x1e_audio::medionSoundRest(sound);
++    if (adsp) {
++        x1eAdspPwrLmtsSetStandby(true);
++        int32_t i = -1; uint32_t v = 0; const int rc = x1e_adsp_pas::setSmp2pSleepState(false, &i, &v);
++        IOLog("[medion-rest] sound processor told to stand by: rc %d entry %d value %#x\n", rc, i, v);
++    }
++}
++static void medionPartsBack(bool adsp, bool sound)
++{
++    if (adsp) { int32_t i = -1; uint32_t v = 0; (void)x1e_adsp_pas::setSmp2pSleepState(true, &i, &v); x1eAdspPwrLmtsSetStandby(false); }
++    if (sound) x1e_audio::medionSoundWake();
++}
++
++static void medionRestEnter()
++{
++    char t[320];
++    medionParts(gMedionClocks, gMedionSound, gMedionAdsp);
++    x1eDispccEnterSleep();
++    X1ECxsdSleepSnap s = {}; x1eCaptureCxsdSnap(s, nullptr); medionSnapText(t, sizeof(t), s);
++    IOLog("[medion-rest] going to sleep: %s\n", t);
++    medionHelpers(t, sizeof(t)); IOLog("[medion-rest] helpers before: %s\n", t);
++    if (gMedionEc) (void)medionEc(true);
++}
++static void medionRestLeaveEarly()
++{
++    if (gMedionEc) (void)medionEc(false);
++    x1eDispccExitSleep();
++    if (gMedionClocks) medionClocks(0u, false);
++}
++static void medionRestLeaveLate()
++{
++    char t[320];
++    medionHelpers(t, sizeof(t)); IOLog("[medion-rest] helpers after: %s\n", t);
++    medionPartsBack(gMedionAdsp != 0u, true);
++    __atomic_store_n(&gMedionRateLog, 6u, __ATOMIC_RELEASE);
++}
++
++static int medionSwitch(struct sysctl_oid *oidp, void *arg, int max, struct sysctl_req *req)
++{
++    volatile uint32_t *p = static_cast<volatile uint32_t *>(arg);
++    int v = static_cast<int>(*p), err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || !req->newptr) return err;
++    if (v < 0 || v > max) return EINVAL;
++    __atomic_store_n(p, static_cast<uint32_t>(v), __ATOMIC_RELEASE);
++    return 0;
++}
++#define MEDION_SWITCH(name, var, max, text) SYSCTL_OID_MANUAL(_debug, OID_AUTO, name, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<uint32_t *>(&var), max, medionSwitch, "I", text)
++MEDION_SWITCH(medion_panel, gMedionPanelPower, 2, "screen electronics off with the screen (0-2)");
++MEDION_SWITCH(medion_clocks, gMedionClocks, 2, "unused blocks off during sleep (0-2)");
++MEDION_SWITCH(medion_dispcc, gMedionDispcc, 2, "display clocks rest during sleep (0-2)");
++MEDION_SWITCH(medion_sound, gMedionSound, 2, "sound rests during sleep (0-2)");
++MEDION_SWITCH(medion_adsp, gMedionAdsp, 1, "sound processor is told about sleep (0/1)");
++MEDION_SWITCH(medion_ec, gMedionEc, 1, "board controller is told about sleep (0/1)");
++
++static int medionNowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int v = static_cast<int>(gMedionNow), err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || !req->newptr) return err;
++    if (v < 0 || v > 15) return EINVAL;
++    const uint32_t was = __atomic_exchange_n(&gMedionNow, static_cast<uint32_t>(v), __ATOMIC_ACQ_REL), add = v & ~was, gone = was & ~v;
++    medionParts((add & 1u) ? 2u : 0u, (add & 2u) ? 2u : 0u, (add & 4u) ? 1u : 0u);
++    if (add & 8u) (void)medionEc(true);
++    if (gone & 8u) (void)medionEc(false);
++    medionPartsBack((gone & 4u) != 0u, (gone & 2u) != 0u);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_now, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, medionNowSysctl, "I", "try parts while awake: 1 clocks 2 sound 4 sound processor 8 board controller");
++
++static int medionStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    if (req->newptr) return EPERM;
++    char b[900], h[320], s1[256];
++    uint32_t live = 0u;
++    if (IODeviceMemory *m = IODeviceMemory::withRange(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize)) {
++        if (IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache)) {
++            x1e_board_pwr::MmioBus bus = { reinterpret_cast<void *>(mm->getVirtualAddress()), x1eGccRd32, x1eGccWr32, x1eGccDelayUs };
++            live = x1e_board_pwr::gdscProbeActiveMask(bus); mm->release();
++        }
++        m->release();
++    }
++    X1ECxsdSleepSnap s = {}; x1eCaptureCxsdSnap(s, nullptr); medionSnapText(s1, sizeof(s1), s); medionHelpers(h, sizeof(h));
++    int p = snprintf(b, sizeof(b), "helpers: %s| %s | blocks %#x:", h, s1, live);
++    for (uint32_t i = 0; i < x1e_board_pwr::kX1EGdscCount && p > 0 && static_cast<size_t>(p) + 20u < sizeof(b); i++)
++        if (live & (1u << i)) p += snprintf(b + p, sizeof(b) - static_cast<size_t>(p), " %s", x1e_board_pwr::kX1EGdscs[i].name);
++    return SYSCTL_OUT(req, b, strlen(b) + 1u);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, medionStateSysctl, "A", "what is powered right now");
+diff --git a/tools/stage1-kc/native-display/X1EBoardPower.h b/tools/stage1-kc/native-display/X1EBoardPower.h
+new file mode 100644
+index 0000000..7f7b3a6
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EBoardPower.h
+@@ -0,0 +1,446 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EBoardPower.h — Lenovo Yoga Slim 7x (Qualcomm X1E80100 / Hamoa) 战役 B 板级降耗核心模型：
++//   1. GCC (0x00100000) 18 个精确 GDSC 偏移（100% 源自 Linux 主线 drivers/clk/qcom/gcc-x1e80100.c）
++//      分级安全门控：
++//        Tier 1 (mode>=1): 完全未用外设 (UFS PHY/MEM + USB4 0/1/2) — PWRSTS_OFF_ON
++//        Tier 2 (mode>=2): 未用 USB4 PCIe Tunnel 0/1/2 (VOTABLE)
++//        Tier 3 (mode>=3): 睡眠期 USB 控制器/PHY 保持态 (PWRSTS_RET_ON, 醒后逆序恢复)
++//   2. DWC3 USB3 (0x0A000000/0x0A600000/0x0A800000) 睡眠期时钟门控与 U2/U3 SUSPHY 恢复状态机
++//   3. PCIe Base Spec 标准 Capability / Extended Capability 遍历器与 ASPM L1 / L1SS 严格有序切换模型
++//      （供 X1ENVMeBlock pcie6a 与 X1EWifi pcie4 复用）
++//
++// 纯内联头文件（零 XNU/IOKit 依赖），可在主机端以 clang ASan+UBSan 全量白盒单测。
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace x1e_board_pwr {
++
++// ============================================================================
++// 通用 MMIO / PCIe 配置空间回调接口（便于内核实机与主机 Mock 单元测试共用）
++// ============================================================================
++
++struct MmioBus {
++    void *ctx;
++    uint32_t (*rd32)(void *ctx, uint32_t off);
++    void (*wr32)(void *ctx, uint32_t off, uint32_t val);
++    void (*delayUs)(void *ctx, uint32_t us);
++};
++
++// ============================================================================
++// 战役 B1-A: Qualcomm X1E80100 GCC (0x00100000) 空闲 GDSC 分级门控
++// ============================================================================
++
++static constexpr uint64_t kGccPhysBase = 0x00100000ULL;
++static constexpr uint32_t kGccPhysSize = 0x000C0000u; // 覆盖最大 GDSC 偏移 0xA3028
++
++// GDSCR / CFG_GDSCR 位域 (Qualcomm gdsc.c)
++static constexpr uint32_t kGdscrSwCollapse      = (1u << 0);
++static constexpr uint32_t kGdscrHwControl       = (1u << 1);
++static constexpr uint32_t kGdscrPwrOn           = (1u << 31);
++static constexpr uint32_t kCfgGdscrPwrDownDone  = (1u << 15);
++static constexpr uint32_t kCfgGdscrPwrUpDone    = (1u << 16);
++
++enum GdscTier : uint8_t {
++    kTierUnusedOff   = 1u, // UFS + USB4 0/1/2 (本机完全无驱动使用，PWRSTS_OFF_ON)
++    kTierTunnelOff   = 2u, // USB4 PCIe Tunnel 0/1/2 (VOTABLE，未使用)
++    kTierUsbSleepRet = 3u, // USB 控制器与 PHY（PWRSTS_RET_ON，仅睡眠期挂起并醒后逆序恢复）
++};
++
++struct GdscDesc {
++    const char *name;
++    uint32_t gdscrOff;
++    uint8_t tier;
++    bool pollCfg;    // 对应 Linux POLL_CFG_GDSCR (+4 偏移为 CFG_GDSCR)
++    bool restoreOnWake;
++};
++
++// 100% 核自 Linux 主线 drivers/clk/qcom/gcc-x1e80100.c (L6547-L6869)
++static constexpr GdscDesc kX1EGdscs[] = {
++    // Tier 1: 完全未用外设 (UFS + USB4)
++    { "ufs_phy",      0x77004u, kTierUnusedOff,   true, false },
++    { "ufs_mem_phy",  0x9E000u, kTierUnusedOff,   true, false },
++    { "usb4_0",       0x9F004u, kTierUnusedOff,   true, false },
++    { "usb4_1",       0x2B004u, kTierUnusedOff,   true, false },
++    { "usb4_2",       0x11004u, kTierUnusedOff,   true, false },
++    // Tier 2: 未用 USB4 PCIe Tunnel
++    { "pcie0_tun",    0xA0004u, kTierTunnelOff,   true, false },
++    { "pcie1_tun",    0x2C004u, kTierTunnelOff,   true, false },
++    { "pcie2_tun",    0x13004u, kTierTunnelOff,   true, false },
++    // Tier 3: 睡眠期 USB 保持态 (必须醒后逆序拉起，保留 QMP PHY 上下文)
++    { "usb20_prim",   0x29004u, kTierUsbSleepRet, true, true  },
++    { "usb30_mp",     0x17004u, kTierUsbSleepRet, true, true  },
++    { "usb30_prim",   0x39004u, kTierUsbSleepRet, true, true  },
++    { "usb30_sec",    0xA1004u, kTierUsbSleepRet, true, true  },
++    { "usb30_tert",   0xA2004u, kTierUsbSleepRet, true, true  },
++    { "usb_mp_ss0",   0x1900Cu, kTierUsbSleepRet, true, true  },
++    { "usb_mp_ss1",   0x5400Cu, kTierUsbSleepRet, true, true  },
++    { "usb_0_phy",    0x50024u, kTierUsbSleepRet, true, true  },
++    { "usb_1_phy",    0x2A024u, kTierUsbSleepRet, true, true  },
++    { "usb_2_phy",    0xA3024u, kTierUsbSleepRet, true, true  },
++};
++
++static constexpr uint32_t kX1EGdscCount =
++    static_cast<uint32_t>(sizeof(kX1EGdscs) / sizeof(kX1EGdscs[0]));
++
++struct GdscSleepState {
++    uint32_t activeMaskBefore;   // 进入睡眠前 PWR_ON==1 的位图
++    uint32_t collapsedMask;      // 本次由软件主动置 SW_COLLAPSE=1 的位图
++    uint32_t alreadyOffMask;     // 进入前即已关闭的位图
++    uint32_t timeoutMask;        // 关闭或恢复轮询超时的位图
++    uint32_t restoredMask;       // 醒后成功拉起的位图
++    uint32_t origGdscr[kX1EGdscCount];
++};
++
++static inline bool gdscIsOn(const MmioBus &gcc, const GdscDesc &d)
++{
++    if (d.pollCfg) {
++        const uint32_t cfg = gcc.rd32(gcc.ctx, d.gdscrOff + 4u);
++        return (cfg & kCfgGdscrPwrUpDone) != 0u;
++    }
++    return (gcc.rd32(gcc.ctx, d.gdscrOff) & kGdscrPwrOn) != 0u;
++}
++
++static inline bool gdscIsOff(const MmioBus &gcc, const GdscDesc &d)
++{
++    if (d.pollCfg) {
++        const uint32_t cfg = gcc.rd32(gcc.ctx, d.gdscrOff + 4u);
++        return (cfg & kCfgGdscrPwrDownDone) != 0u;
++    }
++    return (gcc.rd32(gcc.ctx, d.gdscrOff) & kGdscrPwrOn) == 0u;
++}
++
++static inline uint32_t gdscProbeActiveMask(const MmioBus &gcc)
++{
++    uint32_t mask = 0u;
++    for (uint32_t i = 0u; i < kX1EGdscCount; ++i) {
++        if (gdscIsOn(gcc, kX1EGdscs[i]))
++            mask |= (1u << i);
++    }
++    return mask;
++}
++
++// 按灰度级别 maxTier (0=仅探测, 1=Tier1, 2=Tier1+2, 3=Tier1+2+3) 门控 GDSC
++static inline void gdscEnterSleep(const MmioBus &gcc, uint32_t maxTier, GdscSleepState &st)
++{
++    memset(&st, 0, sizeof(st));
++    for (uint32_t i = 0u; i < kX1EGdscCount; ++i) {
++        const GdscDesc &d = kX1EGdscs[i];
++        const uint32_t val = gcc.rd32(gcc.ctx, d.gdscrOff);
++        st.origGdscr[i] = val;
++        const bool isOn = gdscIsOn(gcc, d);
++        if (isOn)
++            st.activeMaskBefore |= (1u << i);
++        else
++            st.alreadyOffMask |= (1u << i);
++
++        if (maxTier == 0u || d.tier > maxTier)
++            continue;
++        // 原本就处于关闭且 SW_COLLAPSE 已置位时绝不重复写入
++        if (!isOn && (val & kGdscrSwCollapse) != 0u)
++            continue;
++
++        // 跳过 HW_CONTROL 托管中的域，避免干扰硬件自主控制状态机
++        if ((val & kGdscrHwControl) != 0u)
++            continue;
++
++        gcc.wr32(gcc.ctx, d.gdscrOff, val | kGdscrSwCollapse);
++        st.collapsedMask |= (1u << i);
++
++        bool done = false;
++        for (uint32_t t = 0u; t < 40u; ++t) {
++            if (gdscIsOff(gcc, d)) {
++                done = true;
++                break;
++            }
++            if (gcc.delayUs)
++                gcc.delayUs(gcc.ctx, 50u);
++        }
++        if (!done)
++            st.timeoutMask |= (1u << i);
++    }
++}
++
++// 醒后按逆序恢复需要还原的 GDSC（仅还原本次主动关闭且 restoreOnWake==true 的条目）
++static inline void gdscExitSleep(const MmioBus &gcc, GdscSleepState &st)
++{
++    for (int i = static_cast<int>(kX1EGdscCount) - 1; i >= 0; --i) {
++        const uint32_t bit = 1u << static_cast<uint32_t>(i);
++        const GdscDesc &d = kX1EGdscs[i];
++        if (!d.restoreOnWake || (st.collapsedMask & bit) == 0u)
++            continue;
++        const uint32_t val = gcc.rd32(gcc.ctx, d.gdscrOff);
++        gcc.wr32(gcc.ctx, d.gdscrOff, val & ~kGdscrSwCollapse);
++        bool done = false;
++        for (uint32_t t = 0u; t < 40u; ++t) {
++            if (gdscIsOn(gcc, d)) {
++                done = true;
++                break;
++            }
++            if (gcc.delayUs)
++                gcc.delayUs(gcc.ctx, 50u);
++        }
++        if (done)
++            st.restoredMask |= bit;
++        else
++            st.timeoutMask |= bit;
++    }
++}
++
++// ============================================================================
++// 战役 B1-B: DWC3 (X1EUsbXhci) 睡眠期时钟门控与 SUSPHY 恢复状态机
++// ============================================================================
++
++static constexpr uint32_t kDwc3RegGctl         = 0xC110u;
++static constexpr uint32_t kDwc3RegGusb2PhyCfg  = 0xC200u;
++static constexpr uint32_t kDwc3RegGusb3PipeCtl = 0xC2C0u;
++static constexpr uint32_t kDwc3GctlDsblClkGtng = (1u << 0);
++static constexpr uint32_t kDwc3Gusb2Susphy     = (1u << 6);
++static constexpr uint32_t kDwc3Gusb2Enblslpm   = (1u << 8);
++static constexpr uint32_t kDwc3Gusb3Susphy     = (1u << 17);
++
++struct Dwc3SleepSave {
++    bool saved;
++    bool haltedXhci;
++    uint32_t capLen;
++    uint32_t origGctl;
++    uint32_t origPhy2;
++    uint32_t origPipe3;
++    uint32_t origUsbCmd;
++};
++
++static inline void dwc3EnterSleep(const MmioBus &bus, uint32_t sleepMode, bool hasConnectedPort, Dwc3SleepSave &sv)
++{
++    memset(&sv, 0, sizeof(sv));
++    if (sleepMode == 0u)
++        return;
++
++    const uint32_t capVer = bus.rd32(bus.ctx, 0x00u);
++    const uint32_t capLen = capVer & 0xFFu;
++    if (capLen < 0x20u || capLen > 0x100u || (capLen & 3u) != 0u)
++        return;
++
++    sv.capLen = capLen;
++    sv.origGctl = bus.rd32(bus.ctx, kDwc3RegGctl);
++    sv.origPhy2 = bus.rd32(bus.ctx, kDwc3RegGusb2PhyCfg);
++    sv.origPipe3 = bus.rd32(bus.ctx, kDwc3RegGusb3PipeCtl);
++    sv.origUsbCmd = bus.rd32(bus.ctx, capLen + 0x00u);
++    sv.saved = true;
++
++    // mode >= 2 且该控制器无已连接端口时，先干净暂停 xHCI Run/Stop (RS=0) 等待 HCH=1
++    if (sleepMode >= 2u && !hasConnectedPort && (sv.origUsbCmd & 1u) != 0u) {
++        bus.wr32(bus.ctx, capLen + 0x00u, sv.origUsbCmd & ~1u);
++        for (uint32_t t = 0u; t < 40u; ++t) {
++            if ((bus.rd32(bus.ctx, capLen + 0x04u) & 1u) != 0u) {
++                sv.haltedXhci = true;
++                break;
++            }
++            if (bus.delayUs)
++                bus.delayUs(bus.ctx, 500u);
++        }
++    }
++
++    // 恢复 DWC3 硬件时钟门控 (清 DSBLCLKGTNG) 并启用 U2 SUSPHY+ENBLSLPM 与 U3 SUSPHY
++    bus.wr32(bus.ctx, kDwc3RegGusb2PhyCfg, sv.origPhy2 | kDwc3Gusb2Susphy | kDwc3Gusb2Enblslpm);
++    bus.wr32(bus.ctx, kDwc3RegGusb3PipeCtl, sv.origPipe3 | kDwc3Gusb3Susphy);
++    bus.wr32(bus.ctx, kDwc3RegGctl, sv.origGctl & ~kDwc3GctlDsblClkGtng);
++}
++
++static inline void dwc3ExitSleep(const MmioBus &bus, Dwc3SleepSave &sv)
++{
++    if (!sv.saved)
++        return;
++    // 严格逆序：先关时钟门控并清 SUSPHY，再按需恢复 xHCI Run/Stop
++    bus.wr32(bus.ctx, kDwc3RegGctl, sv.origGctl);
++    bus.wr32(bus.ctx, kDwc3RegGusb3PipeCtl, sv.origPipe3);
++    bus.wr32(bus.ctx, kDwc3RegGusb2PhyCfg, sv.origPhy2);
++    if (sv.haltedXhci) {
++        bus.wr32(bus.ctx, sv.capLen + 0x00u, sv.origUsbCmd);
++        for (uint32_t t = 0u; t < 40u; ++t) {
++            if ((bus.rd32(bus.ctx, sv.capLen + 0x04u) & 1u) == 0u)
++                break;
++            if (bus.delayUs)
++                bus.delayUs(bus.ctx, 500u);
++        }
++    }
++    sv.saved = false;
++    sv.haltedXhci = false;
++}
++
++// ============================================================================
++// 战役 B2: PCIe ASPM L1 / L1SS 标准 Capability Walker 与有序节能切换
++// ============================================================================
++
++static constexpr uint8_t  kPciCapIdExp          = 0x10u;
++static constexpr uint16_t kPciExtCapIdL1ss      = 0x001Eu;
++static constexpr uint32_t kPciExpLnkCapOff      = 0x0Cu;
++static constexpr uint32_t kPciExpLnkCtlOff      = 0x10u;
++static constexpr uint32_t kPciL1ssCapOff        = 0x04u;
++static constexpr uint32_t kPciL1ssCtl1Off       = 0x08u;
++
++static constexpr uint32_t kPciExpLnkCapAspmL1   = (1u << 11);
++static constexpr uint32_t kPciExpLnkCapClkPm    = (1u << 18);
++static constexpr uint16_t kPciExpLnkCtlAspmMask = 0x0003u;
++static constexpr uint16_t kPciExpLnkCtlAspmL1   = 0x0002u;
++static constexpr uint16_t kPciExpLnkCtlClkPm    = (1u << 8);
++
++// L1 PM Substates Capability / Control 1 位域 (PCIe 4.0 Spec 7.8.3)
++static constexpr uint32_t kPciL1ssCapPcpm12     = (1u << 0);
++static constexpr uint32_t kPciL1ssCapPcpm11     = (1u << 1);
++static constexpr uint32_t kPciL1ssCapAspm12     = (1u << 2);
++static constexpr uint32_t kPciL1ssCapAspm11     = (1u << 3);
++static constexpr uint32_t kPciL1ssCapL1pmSupp   = (1u << 4);
++static constexpr uint32_t kPciL1ssCtlEnableMask = 0x0000000Fu;
++
++struct PciePortCaps {
++    bool valid;
++    uint16_t expOff;
++    uint16_t l1ssOff;
++    uint32_t lnkCap;
++    uint16_t lnkCtlBoot;
++    uint32_t l1ssCap;
++    uint32_t l1ssCtl1Boot;
++};
++
++struct PcieAspmState {
++    bool active;
++    uint32_t appliedMode; // 0=未改, 1=仅L1, 2=L1+L1SS
++    PciePortCaps rp;
++    PciePortCaps ep;
++    uint16_t rpSavedLnkCtl;
++    uint16_t epSavedLnkCtl;
++    uint32_t rpSavedL1ssCtl1;
++    uint32_t epSavedL1ssCtl1;
++};
++
++static inline uint16_t pcieFindCap(const MmioBus &cfg, uint8_t capId)
++{
++    const uint32_t id = cfg.rd32(cfg.ctx, 0x00u);
++    if (id == 0u || id == 0xFFFFFFFFu)
++        return 0u;
++    const uint32_t sts = (cfg.rd32(cfg.ctx, 0x04u) >> 16) & 0xFFFFu;
++    if ((sts & 0x0010u) == 0u) // Capabilities List bit
++        return 0u;
++    uint16_t off = static_cast<uint16_t>(cfg.rd32(cfg.ctx, 0x34u) & 0xFCu);
++    for (uint32_t guard = 0u; guard < 48u && off >= 0x40u && off < 0x100u; ++guard) {
++        const uint32_t hdr = cfg.rd32(cfg.ctx, off);
++        if (hdr == 0xFFFFFFFFu)
++            return 0u;
++        if ((hdr & 0xFFu) == capId)
++            return off;
++        off = static_cast<uint16_t>((hdr >> 8) & 0xFCu);
++    }
++    return 0u;
++}
++
++static inline uint16_t pcieFindExtCap(const MmioBus &cfg, uint16_t extCapId)
++{
++    uint16_t off = 0x100u;
++    for (uint32_t guard = 0u; guard < 96u && off >= 0x100u && off <= 0xFFCu; ++guard) {
++        const uint32_t hdr = cfg.rd32(cfg.ctx, off);
++        if (hdr == 0u || hdr == 0xFFFFFFFFu)
++            return 0u;
++        if ((hdr & 0xFFFFu) == extCapId)
++            return off;
++        const uint16_t next = static_cast<uint16_t>((hdr >> 20) & 0xFFCu);
++        if (next == 0u || next == off)
++            break;
++        off = next;
++    }
++    return 0u;
++}
++
++static inline void pcieProbePort(const MmioBus &cfg, PciePortCaps &out)
++{
++    memset(&out, 0, sizeof(out));
++    out.expOff = pcieFindCap(cfg, kPciCapIdExp);
++    if (out.expOff == 0u)
++        return;
++    out.valid = true;
++    out.lnkCap = cfg.rd32(cfg.ctx, out.expOff + kPciExpLnkCapOff);
++    out.lnkCtlBoot = static_cast<uint16_t>(cfg.rd32(cfg.ctx, out.expOff + kPciExpLnkCtlOff) & 0xFFFFu);
++    out.l1ssOff = pcieFindExtCap(cfg, kPciExtCapIdL1ss);
++    if (out.l1ssOff != 0u) {
++        out.l1ssCap = cfg.rd32(cfg.ctx, out.l1ssOff + kPciL1ssCapOff);
++        out.l1ssCtl1Boot = cfg.rd32(cfg.ctx, out.l1ssOff + kPciL1ssCtl1Off);
++    }
++}
++
++static inline uint32_t pcieWriteLnkCtl16(const MmioBus &cfg, uint16_t expOff, uint16_t newLnkCtl)
++{
++    const uint32_t regOff = expOff + kPciExpLnkCtlOff;
++    const uint32_t cur = cfg.rd32(cfg.ctx, regOff);
++    const uint32_t next = (cur & 0xFFFF0000u) | static_cast<uint32_t>(newLnkCtl);
++    cfg.wr32(cfg.ctx, regOff, next);
++    return next;
++}
++
++// 进入系统睡眠：按 PCIe Base Spec 严格顺序启用 ASPM L1（mode>=1）与 L1SS（mode>=2）
++// 返回 0=跳过(不支持或 mode==0), 1=已启用 L1, 2=已启用 L1+L1SS
++static inline uint32_t pcieAspmEnterSleep(const MmioBus &rpCfg, const MmioBus &epCfg,
++                                          uint32_t mode, PcieAspmState &st)
++{
++    memset(&st, 0, sizeof(st));
++    pcieProbePort(rpCfg, st.rp);
++    pcieProbePort(epCfg, st.ep);
++    if (mode == 0u || !st.rp.valid || !st.ep.valid)
++        return 0u;
++    if ((st.rp.lnkCap & kPciExpLnkCapAspmL1) == 0u || (st.ep.lnkCap & kPciExpLnkCapAspmL1) == 0u)
++        return 0u;
++
++    st.rpSavedLnkCtl = static_cast<uint16_t>(rpCfg.rd32(rpCfg.ctx, st.rp.expOff + kPciExpLnkCtlOff) & 0xFFFFu);
++    st.epSavedLnkCtl = static_cast<uint16_t>(epCfg.rd32(epCfg.ctx, st.ep.expOff + kPciExpLnkCtlOff) & 0xFFFFu);
++
++    uint32_t applied = 1u;
++    // PCIe 4.0 Spec: 先配 L1SS (双方共同支持的 ASPM L1.1/L1.2 + PCI-PM L1.1/L1.2)，再开 L1
++    if (mode >= 2u && st.rp.l1ssOff != 0u && st.ep.l1ssOff != 0u &&
++        (st.rp.l1ssCap & kPciL1ssCapL1pmSupp) != 0u &&
++        (st.ep.l1ssCap & kPciL1ssCapL1pmSupp) != 0u) {
++        const uint32_t common = (st.rp.l1ssCap & st.ep.l1ssCap) & kPciL1ssCtlEnableMask;
++        if (common != 0u) {
++            st.rpSavedL1ssCtl1 = rpCfg.rd32(rpCfg.ctx, st.rp.l1ssOff + kPciL1ssCtl1Off);
++            st.epSavedL1ssCtl1 = epCfg.rd32(epCfg.ctx, st.ep.l1ssOff + kPciL1ssCtl1Off);
++            // 先写 Root Port 再写 Endpoint，保留高位 T_POWER_ON / Common_Mode_Restore_Time
++            rpCfg.wr32(rpCfg.ctx, st.rp.l1ssOff + kPciL1ssCtl1Off,
++                       (st.rpSavedL1ssCtl1 & ~kPciL1ssCtlEnableMask) | common);
++            epCfg.wr32(epCfg.ctx, st.ep.l1ssOff + kPciL1ssCtl1Off,
++                       (st.epSavedL1ssCtl1 & ~kPciL1ssCtlEnableMask) | common);
++            applied = 2u;
++        }
++    }
++
++    // PCIe Spec: 先在 Upstream (Root Port) 启用 L1，再在 Downstream (Endpoint) 启用 L1 (+ ClockPM)
++    const uint16_t rpNew = static_cast<uint16_t>((st.rpSavedLnkCtl & ~kPciExpLnkCtlAspmMask) | kPciExpLnkCtlAspmL1);
++    uint16_t epNew = static_cast<uint16_t>((st.epSavedLnkCtl & ~kPciExpLnkCtlAspmMask) | kPciExpLnkCtlAspmL1);
++    if ((st.ep.lnkCap & kPciExpLnkCapClkPm) != 0u)
++        epNew |= kPciExpLnkCtlClkPm;
++
++    pcieWriteLnkCtl16(rpCfg, st.rp.expOff, rpNew);
++    pcieWriteLnkCtl16(epCfg, st.ep.expOff, epNew);
++
++    st.active = true;
++    st.appliedMode = applied;
++    return applied;
++}
++
++// 醒后严格逆序恢复：先恢复 Endpoint LnkCtl -> Root Port LnkCtl -> Endpoint L1SS -> Root Port L1SS
++static inline void pcieAspmExitSleep(const MmioBus &rpCfg, const MmioBus &epCfg, PcieAspmState &st)
++{
++    if (!st.active)
++        return;
++    pcieWriteLnkCtl16(epCfg, st.ep.expOff, st.epSavedLnkCtl);
++    pcieWriteLnkCtl16(rpCfg, st.rp.expOff, st.rpSavedLnkCtl);
++    if (st.appliedMode >= 2u && st.rp.l1ssOff != 0u && st.ep.l1ssOff != 0u) {
++        epCfg.wr32(epCfg.ctx, st.ep.l1ssOff + kPciL1ssCtl1Off, st.epSavedL1ssCtl1);
++        rpCfg.wr32(rpCfg.ctx, st.rp.l1ssOff + kPciL1ssCtl1Off, st.rpSavedL1ssCtl1);
++    }
++    st.active = false;
++    st.appliedMode = 0u;
++}
++
++} // namespace x1e_board_pwr
+diff --git a/tools/stage1-kc/native-display/X1EEdpLink.h b/tools/stage1-kc/native-display/X1EEdpLink.h
+new file mode 100644
+index 0000000..c8a52de
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EEdpLink.h
+@@ -0,0 +1,517 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EEdpLink.h — Qualcomm X1E80100 (Yoga Slim 7x 3K OLED ATNA45DC02-0)
++// eDP 控制器 (0x0AEA0000) + 独立 eDP QMP PHY (0x0AEC5000) DPCD D3 / D0 与完整 Link Retrain 状态机。
++//
++// 所有物理地址、寄存器偏移与摆幅/预加重查表 100% 核自：
++//   - 本机实时设备树 (/proc/device-tree): displayport-controller@aea0000, phy@aec5000 (qcom,x1e80100-dp-phy)
++//   - Linux 主线 drivers/phy/qualcomm/phy-qcom-edp.c (x1e80100_phy_cfg / edp_phy_swing_pre_emph_cfg)
++//   - 本仓 X1ETypecDp.h 与 X1EEdpAux.h 已实机验证的 MSM DP v1.4 控制器布局
++//
++// 纯内联头文件（零 XNU/IOKit 依赖），支持主机端 clang ASan+UBSan 全量白盒单测。
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace x1e_edp_link {
++
++// X1E80100 独立 eDP 控制器与 QMP PHY 物理地址
++static constexpr uint64_t kEdpCtrlPhysBase   = 0x0AEA0000ULL;
++static constexpr uint32_t kEdpCtrlPhysSize   = 0x2000u;
++static constexpr uint64_t kEdpPhyPhysBase    = 0x0AEC5000ULL;
++static constexpr uint32_t kEdpPhyPhysSize    = 0x1000u;
++
++// DP 控制器 Link 块偏移 (相对于 0x0AEA0000)
++static constexpr uint32_t kDpMainlinkCtrl          = 0x400u;
++static constexpr uint32_t kDpMainlinkEnable        = (1u << 0);
++static constexpr uint32_t kDpMainlinkReset         = (1u << 1);
++static constexpr uint32_t kDpMainlinkFbBoundarySel = (1u << 25);
++static constexpr uint32_t kDpStateCtrl             = 0x404u;
++static constexpr uint32_t kDpConfigCtrl            = 0x408u;
++static constexpr uint32_t kDpLaneMapping           = 0x438u;
++static constexpr uint32_t kDpMainlinkReady         = 0x440u;
++
++// DP_STATE_CTRL 位定义 (msm dp_reg.h / X1ETypecDp.h 已实机核实)
++static constexpr uint32_t kDpStateTps1       = 0x01u;
++static constexpr uint32_t kDpStateTps2       = 0x02u;
++static constexpr uint32_t kDpStateTps3       = 0x04u;
++static constexpr uint32_t kDpStateTps4       = 0x10u;
++static constexpr uint32_t kDpStateSendVideo  = 0x80u;
++static constexpr uint32_t kDpReadyVideoBit   = 0x01u;
++
++// 独立 eDP QMP PHY TX0/TX1 偏移 (相对于 0x0AEC5000，源自 phy-qcom-edp.c)
++static constexpr uint32_t kEdpPhyTx0Off        = 0x200u; // 0x0AEC5200
++static constexpr uint32_t kEdpPhyTx1Off        = 0x600u; // 0x0AEC5600
++static constexpr uint32_t kTxEmpPost1Lvl       = 0x004u; // 注意：eDP PHY 为 0x004（非 Combo PHY 的 0x00C）
++static constexpr uint32_t kTxDrvLvl            = 0x014u;
++static constexpr uint32_t kTxLdoConfig         = 0x084u;
++
++// Linux phy-qcom-edp.c: edp_phy_swing_pre_emph_cfg (x1e80100_phy_cfg)
++static constexpr uint8_t kEdpSwingLo[4][4] = {
++    { 0x07, 0x0f, 0x16, 0x1f },
++    { 0x0d, 0x16, 0x1e, 0xff },
++    { 0x11, 0x1b, 0xff, 0xff },
++    { 0x16, 0xff, 0xff, 0xff },
++};
++static constexpr uint8_t kEdpPreLo[4][4] = {
++    { 0x05, 0x11, 0x17, 0x1d },
++    { 0x05, 0x11, 0x18, 0xff },
++    { 0x06, 0x11, 0xff, 0xff },
++    { 0x00, 0xff, 0xff, 0xff },
++};
++static constexpr uint8_t kEdpSwingHi[4][4] = {
++    { 0x0b, 0x11, 0x17, 0x1c },
++    { 0x10, 0x19, 0x1f, 0xff },
++    { 0x19, 0x1f, 0xff, 0xff },
++    { 0x1f, 0xff, 0xff, 0xff },
++};
++static constexpr uint8_t kEdpPreHi[4][4] = {
++    { 0x0c, 0x15, 0x19, 0x1e },
++    { 0x0b, 0x15, 0x19, 0xff },
++    { 0x0e, 0x14, 0xff, 0xff },
++    { 0x0d, 0xff, 0xff, 0xff },
++};
++
++struct EdpOps {
++    void *ctx;
++    uint32_t (*dpRd32)(void *ctx, uint32_t off);
++    void (*dpWr32)(void *ctx, uint32_t off, uint32_t val);
++    uint32_t (*phyRd32)(void *ctx, uint32_t off);
++    void (*phyWr32)(void *ctx, uint32_t off, uint32_t val);
++    int (*dpcdRead)(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len);
++    int (*dpcdWrite)(void *ctx, uint32_t addr, const uint8_t *buf, uint32_t len);
++    void (*delayUs)(void *ctx, uint32_t us);
++};
++
++struct EdpSnapshot {
++    bool valid;
++    uint8_t caps[16];       // DPCD 0x000..0x00F
++    uint8_t bwCode;         // DPCD 0x100 (0x06/0x0A/0x14/0x1E)
++    uint8_t laneSet;        // DPCD 0x101 (bit7=enh, bits[4:0]=lanes)
++    uint8_t downspread;     // DPCD 0x107
++    uint8_t mainLinkEnc;    // DPCD 0x108
++    uint8_t edpCfgSet;      // DPCD 0x10A (bit0=ASSR)
++    bool hasEdpCfgSet;
++    uint8_t lanes;          // 1 / 2 / 4
++    uint16_t mbps;          // 1620 / 2700 / 5400 / 8100
++    bool enhFrame;
++    uint32_t origMainlinkCtrl;
++    uint32_t origStateCtrl;
++    uint32_t origConfigCtrl;
++    uint32_t origLaneMap;
++    uint32_t origTx0Drv;
++    uint32_t origTx0Emp;
++    uint32_t origTx0Ldo;
++    uint32_t origTx1Drv;
++    uint32_t origTx1Emp;
++    uint32_t origTx1Ldo;
++};
++
++struct EdpTrainReport {
++    int rc;                 // 0=成功, <0=失败错误码
++    uint8_t stage;          // 0=init, 1=D0, 2=already_locked, 3=CR, 4=EQ, 5=send_video, 6=done
++    uint8_t crLoops;
++    uint8_t eqLoops;
++    uint8_t tpsUsed;        // 2 / 3 / 4
++    uint8_t swing;
++    uint8_t preEmp;
++    uint8_t status[6];      // 最终 DPCD 0x202..0x207
++    uint32_t mainlinkReady; // 最终 kDpMainlinkReady
++};
++
++static inline uint16_t bwCodeToMbps(uint8_t bwCode)
++{
++    switch (bwCode) {
++    case 0x06u: return 1620u;
++    case 0x0Au: return 2700u;
++    case 0x14u: return 5400u;
++    case 0x1Eu: return 8100u;
++    default:    return 0u;
++    }
++}
++
++static inline bool laneCrOk(const uint8_t st[6], uint8_t lanes)
++{
++    for (uint8_t l = 0u; l < lanes; ++l) {
++        if (((st[l >> 1] >> ((l & 1u) * 4u)) & 0x1u) == 0u)
++            return false;
++    }
++    return true;
++}
++
++static inline bool laneEqOk(const uint8_t st[6], uint8_t lanes)
++{
++    for (uint8_t l = 0u; l < lanes; ++l) {
++        if (((st[l >> 1] >> ((l & 1u) * 4u)) & 0x7u) != 0x7u)
++            return false;
++    }
++    return (st[2] & 0x1u) != 0u; // INTERLANE_ALIGN_DONE
++}
++
++static inline void maxAdjustRequest(const uint8_t st[6], uint8_t lanes, uint8_t &vOut, uint8_t &pOut)
++{
++    uint8_t v = 0u, p = 0u;
++    for (uint8_t l = 0u; l < lanes; ++l) {
++        const uint8_t req = static_cast<uint8_t>((st[4u + (l >> 1)] >> ((l & 1u) * 4u)) & 0x0Fu);
++        if ((req & 3u) > v) v = req & 3u;
++        if (((req >> 2) & 3u) > p) p = (req >> 2) & 3u;
++    }
++    if (v + p > 3u)
++        p = static_cast<uint8_t>(3u - v);
++    vOut = v;
++    pOut = p;
++}
++
++static inline bool phySetEdpVoltage(const EdpOps &ops, uint16_t mbps, uint8_t lanes, uint8_t v, uint8_t p)
++{
++    if (!ops.phyWr32 || v > 3u || p > 3u)
++        return false;
++    const bool hi = (mbps > 2700u);
++    const uint8_t sw = hi ? kEdpSwingHi[v][p] : kEdpSwingLo[v][p];
++    const uint8_t pe = hi ? kEdpPreHi[v][p] : kEdpPreLo[v][p];
++    if (sw == 0xFFu || pe == 0xFFu)
++        return false;
++
++    const uint32_t ldo = (mbps <= 2700u) ? 0x51u : 0x91u;
++    ops.phyWr32(ops.ctx, kEdpPhyTx0Off + kTxLdoConfig, ldo);
++    ops.phyWr32(ops.ctx, kEdpPhyTx1Off + kTxLdoConfig, (lanes > 2u) ? ldo : 0x00u);
++    ops.phyWr32(ops.ctx, kEdpPhyTx0Off + kTxDrvLvl, sw);
++    ops.phyWr32(ops.ctx, kEdpPhyTx0Off + kTxEmpPost1Lvl, pe);
++    ops.phyWr32(ops.ctx, kEdpPhyTx1Off + kTxDrvLvl, sw);
++    ops.phyWr32(ops.ctx, kEdpPhyTx1Off + kTxEmpPost1Lvl, pe);
++    return true;
++}
++
++static inline bool setPatternAndWait(const EdpOps &ops, uint32_t stateBit, uint32_t *readyOut)
++{
++    ops.dpWr32(ops.ctx, kDpStateCtrl, 0u);
++    ops.dpWr32(ops.ctx, kDpStateCtrl, stateBit);
++    // TPS1(0x1)->bit3, TPS2(0x2)->bit4, TPS3(0x4)->bit5, TPS4(0x10)->bit7
++    const uint32_t readyBit = (stateBit == kDpStateTps4) ? (1u << 7) : (stateBit << 3);
++    uint32_t v = 0u;
++    for (uint32_t e = 0u; e <= 50000u; e += 200u) {
++        v = ops.dpRd32(ops.ctx, kDpMainlinkReady);
++        if ((v & readyBit) != 0u) {
++            if (readyOut) *readyOut = v;
++            return true;
++        }
++        if (ops.delayUs) ops.delayUs(ops.ctx, 200u);
++    }
++    if (readyOut) *readyOut = v;
++    return false;
++}
++
++static inline bool applyTrainingLanes(const EdpOps &ops, uint16_t mbps, uint8_t lanes,
++                                      uint8_t dpcdPat, uint8_t v, uint8_t p, bool writePattern)
++{
++    if (!phySetEdpVoltage(ops, mbps, lanes, v, p))
++        return false;
++    uint8_t buf[5] = {};
++    uint32_t off = 0u;
++    if (writePattern)
++        buf[off++] = dpcdPat;
++    for (uint8_t l = 0u; l < 4u; ++l) {
++        uint8_t lv = static_cast<uint8_t>(v | (p << 3));
++        if (v == 3u) lv |= 0x04u;        // MAX_SWING_REACHED
++        if (v + p >= 3u) lv |= 0x20u;    // MAX_PRE_EMPHASIS_REACHED
++        buf[off++] = (l < lanes) ? lv : 0u;
++    }
++    return ops.dpcdWrite(ops.ctx, writePattern ? 0x102u : 0x103u, buf, off) == 0;
++}
++
++// 捕获当前亮屏活跃态的完整 eDP 链路参数快照（零硬件写入）
++static inline bool captureSnapshot(const EdpOps &ops, EdpSnapshot &snap)
++{
++    memset(&snap, 0, sizeof(snap));
++    if (!ops.dpRd32 || !ops.dpcdRead)
++        return false;
++    if (ops.dpcdRead(ops.ctx, 0x000u, snap.caps, 16u) != 0)
++        return false;
++    uint8_t linkCfg[2] = {};
++    if (ops.dpcdRead(ops.ctx, 0x100u, linkCfg, 2u) != 0)
++        return false;
++    uint8_t encCfg[2] = {};
++    if (ops.dpcdRead(ops.ctx, 0x107u, encCfg, 2u) == 0) {
++        snap.downspread = encCfg[0];
++        snap.mainLinkEnc = encCfg[1];
++    } else {
++        snap.mainLinkEnc = 0x01u;
++    }
++    uint8_t edpCfg = 0u;
++    if (ops.dpcdRead(ops.ctx, 0x10Au, &edpCfg, 1u) == 0) {
++        snap.edpCfgSet = edpCfg;
++        snap.hasEdpCfgSet = true;
++    }
++
++    snap.bwCode = linkCfg[0];
++    snap.laneSet = linkCfg[1];
++    snap.mbps = bwCodeToMbps(snap.bwCode);
++    snap.lanes = snap.laneSet & 0x1Fu;
++    snap.enhFrame = (snap.laneSet & 0x80u) != 0u;
++    if (snap.mbps == 0u || (snap.lanes != 1u && snap.lanes != 2u && snap.lanes != 4u))
++        return false;
++
++    snap.origMainlinkCtrl = ops.dpRd32(ops.ctx, kDpMainlinkCtrl);
++    snap.origStateCtrl = ops.dpRd32(ops.ctx, kDpStateCtrl);
++    snap.origConfigCtrl = ops.dpRd32(ops.ctx, kDpConfigCtrl);
++    snap.origLaneMap = ops.dpRd32(ops.ctx, kDpLaneMapping);
++    if (ops.phyRd32) {
++        snap.origTx0Drv = ops.phyRd32(ops.ctx, kEdpPhyTx0Off + kTxDrvLvl);
++        snap.origTx0Emp = ops.phyRd32(ops.ctx, kEdpPhyTx0Off + kTxEmpPost1Lvl);
++        snap.origTx0Ldo = ops.phyRd32(ops.ctx, kEdpPhyTx0Off + kTxLdoConfig);
++        snap.origTx1Drv = ops.phyRd32(ops.ctx, kEdpPhyTx1Off + kTxDrvLvl);
++        snap.origTx1Emp = ops.phyRd32(ops.ctx, kEdpPhyTx1Off + kTxEmpPost1Lvl);
++        snap.origTx1Ldo = ops.phyRd32(ops.ctx, kEdpPhyTx1Off + kTxLdoConfig);
++    }
++    snap.valid = true;
++    return true;
++}
++
++// 息屏/睡眠前进入 DPCD D3 并静默 Mainlink（必须在停 DPU INTF_5 之后调用）
++static inline int enterD3(const EdpOps &ops)
++{
++    if (!ops.dpWr32 || !ops.dpcdWrite)
++        return -22;
++    // 1. 停止发送视频符号并停 Mainlink
++    ops.dpWr32(ops.ctx, kDpStateCtrl, 0u);
++    const uint32_t ml = ops.dpRd32(ops.ctx, kDpMainlinkCtrl);
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, ml & ~kDpMainlinkEnable);
++    // 2. 通过 DPCD 0x0600 通知面板进入 D3 (0x02)
++    const uint8_t d3 = 0x02u;
++    int rc = -5;
++    for (int t = 0; t < 2; ++t) {
++        rc = ops.dpcdWrite(ops.ctx, 0x0600u, &d3, 1u);
++        if (rc == 0)
++            break;
++        if (ops.delayUs) ops.delayUs(ops.ctx, 500u);
++    }
++    return rc;
++}
++
++static inline void restoreSnapshotFallback(const EdpOps &ops, const EdpSnapshot &snap)
++{
++    if (!snap.valid)
++        return;
++    if (ops.phyWr32) {
++        ops.phyWr32(ops.ctx, kEdpPhyTx0Off + kTxLdoConfig, snap.origTx0Ldo);
++        ops.phyWr32(ops.ctx, kEdpPhyTx1Off + kTxLdoConfig, snap.origTx1Ldo);
++        ops.phyWr32(ops.ctx, kEdpPhyTx0Off + kTxDrvLvl, snap.origTx0Drv);
++        ops.phyWr32(ops.ctx, kEdpPhyTx0Off + kTxEmpPost1Lvl, snap.origTx0Emp);
++        ops.phyWr32(ops.ctx, kEdpPhyTx1Off + kTxDrvLvl, snap.origTx1Drv);
++        ops.phyWr32(ops.ctx, kEdpPhyTx1Off + kTxEmpPost1Lvl, snap.origTx1Emp);
++    }
++    ops.dpWr32(ops.ctx, kDpConfigCtrl, snap.origConfigCtrl);
++    ops.dpWr32(ops.ctx, kDpLaneMapping, snap.origLaneMap);
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, snap.origMainlinkCtrl | kDpMainlinkEnable);
++    ops.dpWr32(ops.ctx, kDpStateCtrl, snap.origStateCtrl ? snap.origStateCtrl : kDpStateSendVideo);
++}
++
++// 唤醒：DPCD D0 -> 检查锁存 -> 按需执行 TPS1 CR + TPS3/TPS2 EQ -> 恢复视频流 SEND_VIDEO
++static inline EdpTrainReport exitD0AndRetrain(const EdpOps &ops, const EdpSnapshot &snap)
++{
++    EdpTrainReport rep{};
++    rep.rc = -1;
++    if (!ops.dpRd32 || !ops.dpWr32 || !ops.dpcdRead || !ops.dpcdWrite || !snap.valid) {
++        rep.rc = -22;
++        return rep;
++    }
++
++    // 1. 唤醒面板至 D0 (0x01)
++    rep.stage = 1u;
++    const uint8_t d0 = 0x01u;
++    int d0Rc = -5;
++    for (int t = 0; t < 4; ++t) {
++        d0Rc = ops.dpcdWrite(ops.ctx, 0x0600u, &d0, 1u);
++        if (d0Rc == 0)
++            break;
++        if (ops.delayUs) ops.delayUs(ops.ctx, 2000u);
++    }
++    if (d0Rc != 0) {
++        rep.rc = -5;
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++    if (ops.delayUs) ops.delayUs(ops.ctx, 5000u);
++
++    // 2. 先恢复 Mainlink 使能，读 DPCD 0x202..0x207 判定是否已免训练保锁
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, snap.origMainlinkCtrl | kDpMainlinkEnable);
++    if (false && ops.dpcdRead(ops.ctx, 0x202u, rep.status, 6u) == 0 &&   // Medion: always train
++        laneCrOk(rep.status, snap.lanes) && laneEqOk(rep.status, snap.lanes)) {
++        rep.stage = 2u;
++        ops.dpWr32(ops.ctx, kDpStateCtrl, kDpStateSendVideo);
++        for (uint32_t i = 0u; i < 25u; ++i) {
++            rep.mainlinkReady = ops.dpRd32(ops.ctx, kDpMainlinkReady);
++            if ((rep.mainlinkReady & kDpReadyVideoBit) != 0u)
++                break;
++            if (ops.delayUs) ops.delayUs(ops.ctx, 1000u);
++        }
++        rep.rc = 0;
++        return rep;
++    }
++
++    // 3. 执行完整 Link Retrain (保留原 MSA/色深配置，重置 Mainlink 并重跑 CR -> EQ)
++    const uint32_t mlBase = snap.origMainlinkCtrl & ~(kDpMainlinkEnable | kDpMainlinkReset);
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, mlBase);
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, mlBase | kDpMainlinkReset);
++    if (ops.delayUs) ops.delayUs(ops.ctx, 100u);
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, mlBase);
++    /* 训练阶段暂不置 FB_BOUNDARY_SEL，防止 DPU 未送帧边界时 TPS1 Ready 超时 (rdy=0x8001) */
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, (mlBase & ~kDpMainlinkFbBoundarySel) | kDpMainlinkEnable);
++    ops.dpWr32(ops.ctx, kDpConfigCtrl, snap.origConfigCtrl);
++    ops.dpWr32(ops.ctx, kDpLaneMapping, snap.origLaneMap ? snap.origLaneMap : 0xE4u);
++    ops.dpWr32(ops.ctx, kDpStateCtrl, 0u);
++
++    const uint8_t bw[2] = { snap.bwCode, snap.laneSet };
++    const uint8_t enc[2] = { snap.downspread, static_cast<uint8_t>(snap.mainLinkEnc ? snap.mainLinkEnc : 0x01u) };
++    if (ops.dpcdWrite(ops.ctx, 0x100u, bw, 2u) != 0 ||
++        ops.dpcdWrite(ops.ctx, 0x107u, enc, 2u) != 0) {
++        rep.rc = -5;
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++    // R3.1: 冷上电后恢复 DPCD 0x10A (eDP ASSR 扰码配置)，避免面板与发射端扰码种子失配
++    if (snap.hasEdpCfgSet && snap.edpCfgSet != 0u) {
++        (void)ops.dpcdWrite(ops.ctx, 0x10Au, &snap.edpCfgSet, 1u);
++    }
++
++    const uint8_t interval = snap.caps[14] & 0x7Fu;
++    const uint32_t crDelay = interval ? (interval > 4u ? 16000u : interval * 4000u) : 100u;
++    const uint32_t eqDelay = interval ? (interval > 4u ? 16000u : interval * 4000u) : 400u;
++
++    // 3a. Clock Recovery (TPS1, scrambling off = 0x21)
++    rep.stage = 3u;
++    if (!setPatternAndWait(ops, kDpStateTps1, &rep.mainlinkReady)) {
++        rep.rc = -110;
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++    uint8_t v = 0u, p = 0u, sameV = 0u, lastV = 0xFFu;
++    if (!applyTrainingLanes(ops, snap.mbps, snap.lanes, 0x21u, v, p, true)) {
++        rep.rc = -5;
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++    bool crOk = false;
++    for (rep.crLoops = 1u; rep.crLoops <= 10u; ++rep.crLoops) {
++        if (ops.delayUs) ops.delayUs(ops.ctx, crDelay);
++        if (ops.dpcdRead(ops.ctx, 0x202u, rep.status, 6u) != 0) {
++            rep.rc = -5;
++            break;
++        }
++        if (laneCrOk(rep.status, snap.lanes)) {
++            crOk = true;
++            break;
++        }
++        uint8_t nv = 0u, np = 0u;
++        maxAdjustRequest(rep.status, snap.lanes, nv, np);
++        if (v == 3u && nv == 3u)
++            break;
++        sameV = (nv == lastV) ? static_cast<uint8_t>(sameV + 1u) : 0u;
++        lastV = nv;
++        if (sameV >= 5u)
++            break;
++        v = nv;
++        p = np;
++        if (!applyTrainingLanes(ops, snap.mbps, snap.lanes, 0x21u, v, p, false)) {
++            rep.rc = -5;
++            break;
++        }
++    }
++    rep.swing = v;
++    rep.preEmp = p;
++    if (!crOk) {
++        if (rep.rc == -1) rep.rc = -71;
++        const uint8_t offPat = 0u;
++        (void)ops.dpcdWrite(ops.ctx, 0x102u, &offPat, 1u);
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++
++    // 3b. Channel Equalization (优先按面板能力选 TPS4(HBR3) -> TPS3 -> TPS2)
++    rep.stage = 4u;
++    const bool hasTps4 = (snap.mbps >= 8100u) && ((snap.caps[3] & 0x80u) != 0u);
++    const bool hasTps3 = (snap.caps[2] & 0x40u) != 0u;
++    uint32_t eqStateBit = kDpStateTps2;
++    uint8_t eqDpcdPat = 0x22u; // TPS2 + scrambling off
++    rep.tpsUsed = 2u;
++    if (hasTps4) {
++        eqStateBit = kDpStateTps4;
++        eqDpcdPat = 0x07u;     // TPS4 (DP 1.4 要求保持 scrambling on)
++        rep.tpsUsed = 4u;
++    } else if (hasTps3) {
++        eqStateBit = kDpStateTps3;
++        eqDpcdPat = 0x23u;     // TPS3 + scrambling off
++        rep.tpsUsed = 3u;
++    }
++
++    if (!setPatternAndWait(ops, eqStateBit, &rep.mainlinkReady)) {
++        rep.rc = -110;
++        const uint8_t offPat = 0u;
++        (void)ops.dpcdWrite(ops.ctx, 0x102u, &offPat, 1u);
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++    if (!applyTrainingLanes(ops, snap.mbps, snap.lanes, eqDpcdPat, v, p, true)) {
++        rep.rc = -5;
++        const uint8_t offPat = 0u;
++        (void)ops.dpcdWrite(ops.ctx, 0x102u, &offPat, 1u);
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++    bool eqOk = false;
++    for (rep.eqLoops = 1u; rep.eqLoops <= 6u; ++rep.eqLoops) {
++        if (ops.delayUs) ops.delayUs(ops.ctx, eqDelay);
++        if (ops.dpcdRead(ops.ctx, 0x202u, rep.status, 6u) != 0) {
++            rep.rc = -5;
++            break;
++        }
++        if (!laneCrOk(rep.status, snap.lanes)) {
++            rep.rc = -72;
++            break;
++        }
++        if (laneEqOk(rep.status, snap.lanes)) {
++            eqOk = true;
++            break;
++        }
++        maxAdjustRequest(rep.status, snap.lanes, v, p);
++        if (!applyTrainingLanes(ops, snap.mbps, snap.lanes, eqDpcdPat, v, p, false)) {
++            rep.rc = -5;
++            break;
++        }
++    }
++    rep.swing = v;
++    rep.preEmp = p;
++
++    // 4. 退出训练图案并恢复 SEND_VIDEO (0x80)
++    const uint8_t disablePat = 0u;
++    (void)ops.dpcdWrite(ops.ctx, 0x102u, &disablePat, 1u);
++    if (!eqOk) {
++        if (rep.rc == -1) rep.rc = -73;
++        restoreSnapshotFallback(ops, snap);
++        return rep;
++    }
++
++    rep.stage = 5u;
++    ops.dpWr32(ops.ctx, kDpStateCtrl, 0u);
++    ops.dpWr32(ops.ctx, kDpMainlinkCtrl, snap.origMainlinkCtrl | kDpMainlinkEnable);
++    ops.dpWr32(ops.ctx, kDpConfigCtrl, snap.origConfigCtrl);
++    ops.dpWr32(ops.ctx, kDpStateCtrl, kDpStateSendVideo);
++    bool vidReady = false;
++    for (uint32_t i = 0u; i < 50u; ++i) {
++        rep.mainlinkReady = ops.dpRd32(ops.ctx, kDpMainlinkReady);
++        if ((rep.mainlinkReady & kDpReadyVideoBit) != 0u) {
++            vidReady = true;
++            break;
++        }
++        if (ops.delayUs) ops.delayUs(ops.ctx, 1000u);
++    }
++    rep.stage = 6u;
++    rep.rc = vidReady ? 0 : -111;
++    return rep;
++}
++
++} // namespace x1e_edp_link
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 4bc128d..159aa94 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -47,6 +47,8 @@
+ #include "X1EMemlat.h"
+ #include "X1ETsens.h"
+ #include "X1EYogaEC.h"
++#include "X1EEdpLink.h"
++#include "X1EBoardPower.h"
+ #include "X1EAdspSurvey.h"
+ #include "X1EBattery.h"
+ #include "X1EAppleSmc.h"
+@@ -2938,7 +2940,17 @@ static volatile uint8_t *gX1EBattIpccBase = nullptr;
+ static QcomGlink gX1EGlink = {};
+ static QcomGlinkChannel *gX1EPmicChan = nullptr;
+ static uint8_t *gX1EPmicRxStorage = nullptr;
++static volatile uint32_t gMedionRateLog = 0u;
+ static QcomGlinkChannel *gX1EAudioChan = nullptr;
++static QcomGlinkChannel *gX1EPwrLmtsChan = nullptr;
++static uint8_t *gX1EPwrLmtsRxStorage = nullptr;
++static volatile bool gX1EPwrLmtsUp = false;
++static void x1ePwrLmtsStateCb(void *, QcomGlinkChannel *, int up)
++{
++    __atomic_store_n(&gX1EPwrLmtsUp, up != 0, __ATOMIC_RELEASE);
++    IOLog("[medion-rest] sound processor standby channel %s\n", up ? "up" : "down");
++}
++static void x1ePwrLmtsRecvCb(void *, QcomGlinkChannel *, const uint8_t *, uint32_t) {}
+ static uint8_t *gX1EAudioRxStorage = nullptr;
+ static QcomGlinkChannel *gX1EQrtrChan = nullptr;
+ static uint8_t *gX1EQrtrRxStorage = nullptr;
+@@ -3517,6 +3529,8 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+         int ma = 0;
+         const uint32_t rateMag = x1e_saver::rateMagnitude(st.rate);
+         static uint32_t rateLog = 0;
++        const uint32_t afterWake = __atomic_load_n(&gMedionRateLog, __ATOMIC_ACQUIRE);      // the first readings after sleep, each one
++        if (afterWake) { __atomic_store_n(&gMedionRateLog, afterWake - 1u, __ATOMIC_RELEASE); rateLog = 0; }
+         if (rateLog++ % 6u == 0u)
+             IOLog("[medion-batt] rate %d (%u) unit %u %u mV state %#x left %u\n", static_cast<int32_t>(st.rate), rateMag,
+                   gX1EBattSnap.powerUnit, st.battery_voltage, st.battery_state, st.capacity);
+@@ -3879,6 +3893,11 @@ static int x1eBattStartLocked()
+     gX1EPmicChan = qcom_glink_channel(&gX1EGlink, "PMIC_RTR_ADSP_APPS", 2048u, 4u, gX1EPmicRxStorage, &kPmicClient, nullptr, 1);
+     static const QcomGlinkClient kAudioClient = { x1eAudioStateCb, x1eAudioRecvCb };
+     gX1EAudioChan = qcom_glink_channel(&gX1EGlink, "adsp_apps", 512u, 16u, gX1EAudioRxStorage, &kAudioClient, nullptr, 1);
++    if (!gX1EPwrLmtsRxStorage) gX1EPwrLmtsRxStorage = static_cast<uint8_t *>(IOMallocZero(4u * 256u));
++    if (gX1EPwrLmtsRxStorage) {
++        static const QcomGlinkClient kPwrLmtsClient = { x1ePwrLmtsStateCb, x1ePwrLmtsRecvCb };
++        gX1EPwrLmtsChan = qcom_glink_channel(&gX1EGlink, "APPS_ADSP_PWR_LMTS_GLINK_PORT", 256u, 4u, gX1EPwrLmtsRxStorage, &kPwrLmtsClient, nullptr, 1);
++    }
+     if (gX1EQrtrEnabled)
+         (void)x1eQrtrAttachLocked();
+     if (!gX1EPmicChan)
+@@ -4170,10 +4189,12 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
+         gX1EUcsiDeferred = false;
+         gX1EPmicChan = nullptr;
+         gX1EAudioChan = nullptr;
++        gX1EPwrLmtsChan = nullptr;
+         gX1EQrtrChan = nullptr;
+         x1e_frpc::resetChannelOnGlinkRebuild();
+         gX1EPmicUp = false;
+         gX1EAudioUp = false;
++        __atomic_store_n(&gX1EPwrLmtsUp, false, __ATOMIC_RELEASE);
+         gX1EAudioQuerySent = false;
+         gX1EQrtrInited = false;
+         gX1EQrtrEnabled = true;
+@@ -5028,6 +5049,33 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+     }
+ }
+ 
++static volatile int32_t gMedionPanelSleep = 0;    // 1 = stop the picture signal while the screen is off
++static volatile uint32_t gMedionPanelPaused = 0u;
++static int medionVpuSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int val = static_cast<int>(x1e_vpu33::getSleepMode());
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || !req->newptr) return err;
++    if (val < 0 || val > 1) return EINVAL;
++    x1e_vpu33::setSleepMode(static_cast<uint32_t>(val));
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_sleep_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, medionVpuSleepSysctl, "I", "video chip off during sleep (0/1)");
++static int medionPanelSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int val = __atomic_load_n(&gMedionPanelSleep, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || !req->newptr) return err;
++    if (val < 0 || val > 1) return EINVAL;
++    __atomic_store_n(&gMedionPanelSleep, val, __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_sleep_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, medionPanelSleepSysctl, "I", "picture signal stopped while the screen is off (0/1)");
++
++#include "MedionRest.h"
++
+ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
+                                           void *messageArgument, vm_size_t)
+ {
+@@ -5043,21 +5091,26 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
+             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))
+                 hidFn();
++            if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
++                wifiFn();
+             if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
+                 gpuFn();
+         }
++        x1e_vpu33::prepareForSystemSleep();
+         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+ #if X1E_USB4_HANDOFF
+         x1eInvalidateReservedPan();
+ #endif
+         if (gX1ECpuFreqReady)
+             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
++        medionRestEnter();
+         if (messageArgument)
+             acknowledgeSleepWakeNotification(messageArgument);
+         return kIOReturnSuccess;
+     }
+     case kIOMessageSystemWillPowerOn: {
+         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
++        medionRestLeaveEarly();
+         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
+ #if X1E_USB4_HANDOFF
+         x1eInvalidateReservedPan();
+@@ -5071,8 +5124,13 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+                 gpuFn();
+             if (auto hidFn = __atomic_load_n(&shared->hidPostWakeFn, __ATOMIC_ACQUIRE))
+                 hidFn();
++            x1e_vpu33::resumeFromSystemSleep();
++            if (auto wifiFn = __atomic_load_n(&shared->wifiPostWakeFn, __ATOMIC_ACQUIRE))
++                wifiFn();
++            IOLog("[medion-dev] awake, devices still marked resting %#x\n", __atomic_load_n(&shared->sleepQuiesceMask, __ATOMIC_ACQUIRE));
+             __atomic_store_n(&shared->systemSleeping, 0u, __ATOMIC_RELEASE);
+         }
++        medionRestLeaveLate();
+         if (gov >= 1 && gX1ECpuGovCall) {
+             uint64_t dl = 0;
+             clock_interval_to_deadline(20u, kMillisecondScale, &dl);
+@@ -5129,6 +5187,16 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_hw_wdog);
+     sysctl_register_oid(&sysctl__debug_x1e_edp_aux);
+     sysctl_register_oid(&sysctl__debug_x1e_brightness);
++    sysctl_register_oid(&sysctl__debug_x1e_vpu_sleep_mode);
++    sysctl_register_oid(&sysctl__debug_x1e_dpu_sleep_mode);
++    sysctl_register_oid(&sysctl__debug_medion_panel);
++    sysctl_register_oid(&sysctl__debug_medion_clocks);
++    sysctl_register_oid(&sysctl__debug_medion_dispcc);
++    sysctl_register_oid(&sysctl__debug_medion_sound);
++    sysctl_register_oid(&sysctl__debug_medion_adsp);
++    sysctl_register_oid(&sysctl__debug_medion_ec);
++    sysctl_register_oid(&sysctl__debug_medion_now);
++    sysctl_register_oid(&sysctl__debug_medion_state);
+     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_probe);
+     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_khz);
+     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_gov);
+@@ -6599,7 +6667,23 @@ IOReturn XnuDisplay::do_power_state_change_gated()
+         }
+         if (fVBL) fVBL->cancelTimeout();
+         (void)x1eEdpSetRaw(0u, false);
++        const uint32_t panelMode = __atomic_load_n(&gMedionPanelPower, __ATOMIC_ACQUIRE);
++        if ((__atomic_load_n(&gMedionPanelSleep, __ATOMIC_ACQUIRE) != 0 || panelMode) && fDpuMdp && fDpuIntfOff != 0u &&
++            __atomic_load_n(&gMedionPanelPaused, __ATOMIC_ACQUIRE) == 0u) {
++            fDpuMdp[fDpuIntfOff / 4u] = 0u;
++            __asm__ volatile("dsb sy" ::: "memory");
++            __atomic_store_n(&gMedionPanelPaused, 1u, __ATOMIC_RELEASE);
++            IOLog("[medion-dev] picture signal stopped\n");
++            medionPanelOff(panelMode);
++        }
+     } else {
++        if (__atomic_exchange_n(&gMedionPanelPaused, 0u, __ATOMIC_ACQ_REL) != 0u && fDpuMdp && fDpuIntfOff != 0u) {
++            fDpuMdp[fDpuIntfOff / 4u] = 1u;
++            __asm__ volatile("dsb sy" ::: "memory");
++            IOSleep(20);
++            medionPanelOn();
++            IOLog("[medion-dev] picture signal running again\n");
++        }
+         fPrevVblTs = 0;
+         fVBLDue = 0;
+         fLastVSyncStamp = 0;
+diff --git a/tools/stage1-kc/native-display/X1EPlatformShared.h b/tools/stage1-kc/native-display/X1EPlatformShared.h
+index 9cd6f96..7adeec5 100644
+--- a/tools/stage1-kc/native-display/X1EPlatformShared.h
++++ b/tools/stage1-kc/native-display/X1EPlatformShared.h
+@@ -50,6 +50,9 @@ struct X1EPlatformShared {
+     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
+     volatile uint32_t cdspActiveCount;
+     IOLock *rpmhLock;
++    volatile uint32_t sleepQuiesceMask;             // which devices reported "resting"
++    void (*volatile wifiPreSleepFn)(void);
++    void (*volatile wifiPostWakeFn)(void);
+     volatile uint32_t batterySaver;     // 1 while the battery saver is active: lower graphics clock, slower idle USB polling
+ };
+ 
+diff --git a/tools/stage1-kc/native-display/X1EPowerContract.h b/tools/stage1-kc/native-display/X1EPowerContract.h
+new file mode 100644
+index 0000000..bcdd8e7
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EPowerContract.h
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EPowerContract.h: X1E80100 原生驱动统一电源契约（参考 UniXNU-piano PianoPowerContract.h 洁净室实现）。
++// 职责：
++//   1. 为每个原生驱动提供统一的 2 态（kOff / kOn）IOPMrootDomain 电源树挂载辅助函数 x1ePowerJoin()；
++//   2. 提供与内核解耦的 x1eCancelSystemSleep() 接口（通过 IOPMrootDomain::callPlatformFunction("x1e-sleep-cancel")），
++//      驱动在 kOff 或 PreSleep 遇到致命硬件异常时可安全取消本次系统挂起，避免带病入睡引发醒后死机；
++//   3. 维护 X1EPlatformShared::sleepQuiesceMask 静默位图，便于内核与诊断 sysctl 追踪各外设休眠就绪状态。
++
++#pragma once
++
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/pwr_mgt/IOPM.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <stdint.h>
++
++#include "X1EPlatformShared.h"
++
++namespace x1epower {
++
++// 统一 2 态电源序号：0=已静默休眠（kOff），1=正常工作（kOn）
++enum : unsigned long {
++    kOff = 0,
++    kOn = 1,
++    kStateCount = 2,
++};
++
++// 各驱动在 X1EPlatformShared::sleepQuiesceMask 中的位定义
++enum : uint32_t {
++    kQuiesceDisplay = 1u << 0,
++    kQuiesceGpu     = 1u << 1,
++    kQuiesceWifi    = 1u << 2,
++    kQuiesceBt      = 1u << 3,
++    kQuiesceUsb     = 1u << 4,
++    kQuiesceNvme    = 1u << 5,
++    kQuiesceAudio   = 1u << 6,
++    kQuiesceHid     = 1u << 7,
++};
++
++inline IOPMPowerState *powerStates()
++{
++    static IOPMPowerState states[kStateCount] = {
++        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
++        { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
++    };
++    return states;
++}
++
++// 在驱动 start() 硬件就绪后调用，正式挂入 IOPMrootDomain 电源树
++inline IOReturn join(IOService *driver)
++{
++    if (!driver)
++        return kIOReturnBadArgument;
++    driver->PMinit();
++    if (IOPlatformExpert *plat = IOService::getPlatform()) {
++        plat->PMRegisterDevice(driver->getProvider(), driver);
++    }
++    IOReturn r = driver->registerPowerDriver(driver, powerStates(), kStateCount);
++    if (r == kIOReturnSuccess) {
++        driver->changePowerStateTo(kOn);
++    }
++    return r;
++}
++
++// 通过 IOPMrootDomain 平台函数取消正在进行的系统挂起（无硬符号链接依赖，老内核安全返回 kIOReturnUnsupported）
++inline IOReturn cancelSystemSleep(const char *who, const char *why)
++{
++    IOService *root = IOService::getPMRootDomain();
++    if (!root)
++        return kIOReturnNotReady;
++    return root->callPlatformFunction("x1e-sleep-cancel", false,
++                                      const_cast<char *>(who ? who : "unknown"),
++                                      const_cast<char *>(why ? why : "unspecified"),
++                                      nullptr, nullptr);
++}
++
++// 标记或清除本驱动在共享静默位图中的状态位
++inline void markQuiesced(uint32_t bit, bool quiesced)
++{
++    X1EPlatformShared *shared = x1ePlatformShared();
++    if (!shared)
++        return;
++    if (quiesced) {
++        __atomic_fetch_or(&shared->sleepQuiesceMask, bit, __ATOMIC_RELEASE);
++    } else {
++        __atomic_fetch_and(&shared->sleepQuiesceMask, ~bit, __ATOMIC_RELEASE);
++    }
++}
++
++} // namespace x1epower
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+index ba94ce5..62e111b 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+@@ -17,6 +17,7 @@
+ #include "X1EGpuSlumberPolicy.h"
+ #include "X1EGpuTlbBatch.h"
+ #include "X1EPlatformShared.h"
++#include "../native-display/X1EPowerContract.h"
+ 
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IODeviceMemory.h>
+@@ -3266,22 +3267,39 @@ bool x1eGpuWakeFromSlumber()
+ 
+ void x1eGpuPrepareForSystemSleep()
+ {
+-    x1eGmuPreSystemSleep();
+-    if (!gCp.ready || !gCp.lock)
++    if (!gCp.ready || !gCp.lock) {
++        x1eGmuPreSystemSleep();
+         return;
++    }
++    /* 先阻断外部提交并通知 GMU DCVS 停手，再单线程刷新 TLB、关断 GX 并门控非保留时钟 */
++    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
++    x1eGmuPreSystemSleep();
++    const uint64_t t0 = mach_absolute_time();
+     x1eGpuFlushPendingTlb();
+     IOLockLock(gCp.lock);
+-    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
+     bool ok = enterSlumberLocked(true);
++    bool clkGated = false;
++    if (ok) {
++        clkGated = x1eGmuSystemSleepGateClocks(true);
++    }
+     IOLockUnlock(gCp.lock);
+-    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d gxPowered=%d\n",
+-          ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
++    uint64_t elapsedNs = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &elapsedNs);
++    if (ok) {
++        x1epower::markQuiesced(x1epower::kQuiesceGpu, true);
++    } else if (__atomic_load_n(&gX1EGpuSleepClkGate, __ATOMIC_ACQUIRE) != 0) {
++        (void)x1epower::cancelSystemSleep("X1EAdreno", "gpu-slumber-failed");
++    }
++    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d clkGate=%d gxPowered=%d (%llu ms)\n",
++          ok ? 1 : 0, clkGated ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0, elapsedNs / 1000000ULL);
+ }
+ 
+ void x1eGpuResumeFromSystemSleep()
+ {
++    x1epower::markQuiesced(x1epower::kQuiesceGpu, false);
+     if (gCp.ready && gCp.lock) {
+         IOLockLock(gCp.lock);
++        (void)x1eGmuSystemSleepGateClocks(false);
+         bool ok = wakeFromSlumberLocked();
+         __atomic_store_n(&gCp.systemSleepBlocked, false, __ATOMIC_RELEASE);
+         IOLockUnlock(gCp.lock);
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+index 9816d40..99ab7bf 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -50,12 +50,21 @@ static constexpr IOPhysicalAddress kSmmuPhys     = 0x03DA0000ULL;
+ static constexpr uint32_t          kSmmuBytes    = 0x40000u;
+ static constexpr IOPhysicalAddress kPdcPhys      = 0x0B280000ULL;
+ static constexpr uint32_t          kPdcBytes     = 0x10000u;
++static constexpr IOPhysicalAddress kGccGpuPhys   = 0x00171000ULL;
++static constexpr uint32_t          kGccGpuBytes  = 0x1000u;
+ 
+ static constexpr uint32_t kGmuGpuDelta = 0x6A000u; // 0x03d6a000 - 0x03d00000
+ static constexpr uint32_t kGmuChipId   = 0x07050001u; // X1-85 (C512v2)
+ 
+-// GPUCC GX GDSCR offset
+-static constexpr uint32_t kCcGxGdscr   = 0x905Cu;
++// GPUCC & GCC clock offsets for M3/R4.0 system sleep clock gating
++static constexpr uint32_t kCcDemetCbcr        = 0x900Cu;
++static constexpr uint32_t kCcGxGdscr          = 0x905Cu;
++static constexpr uint32_t kCcCxGdscr          = 0x9108u;
++static constexpr uint32_t kCcCxGmuCbcr        = 0x913Cu;
++static constexpr uint32_t kCcCxoCbcr          = 0x9144u;
++static constexpr uint32_t kCcHubCxIntCbcr     = 0x9148u;
++static constexpr uint32_t kGccMemnocGfxOff    = 0x010u;
++static constexpr uint32_t kGccDdrssGpuAxiOff  = 0x15Cu;
+ 
+ // GPU register dword offsets (relative to 0x03d00000)
+ static constexpr uint32_t kRegRbbmStatus   = 0x0210u;
+@@ -92,6 +101,8 @@ static constexpr uint32_t kGmuGeneral10           = 0x1F9CFu;
+ static constexpr uint32_t kGmuAoHostIntrClr       = 0x23B04u;
+ static constexpr uint32_t kGmuAoHostIntrStatus    = 0x23B05u;
+ static constexpr uint32_t kGmuAoHostIntrMask      = 0x23B06u;
++static constexpr uint32_t kGmuRsccControlReq      = 0x23B07u;
++static constexpr uint32_t kGmuRsccControlAck      = 0x23B08u;
+ static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
+ static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
+ static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
+@@ -375,8 +386,19 @@ struct __attribute__((packed)) HfiBwTableMsg {
+ 
+ // Retained global state so GMU SMMU tables and buffers stay pinned for boot lifetime
+ struct GmuBringupState {
+-    MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc;
++    MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc, gccGpu;
+     volatile uint32_t *gpuccVa = nullptr;
++    bool sleepClksGated = false;
++    bool rsccStopped = false;
++    uint64_t rsccStopOk = 0;
++    uint64_t rsccStopFail = 0;
++    uint64_t rsccStartOk = 0;
++    uint64_t rsccStartFail = 0;
++    uint32_t rsccLastStatus0 = 0;
++    uint32_t rsccLastAck = 0;
++    bool cxGdscHwSet = false;
++    uint32_t cxGdscSaved = 0;
++    uint32_t cxGdscSleepVal = 0;
+     PageTableArena pt;
+     GmuBuf icache, dummy, debug, log, hfi;
+     uint32_t hfiSeq = 0;
+@@ -1599,6 +1621,8 @@ volatile int32_t gX1EGpuComputeBoost = 0;
+ volatile int32_t gX1EDdrBwFloor = 1;
+ volatile int32_t gX1EGpuSlumberMode = 0;
+ volatile int32_t gX1EGpuSlumberMs = 500;
++volatile int32_t gX1EGpuSleepClkGate = 0; // off until switched on
++volatile int32_t gX1EGpuRsccSleep = 2;
+ volatile int32_t gX1EGpuOcMaxOpp = 0;
+ 
+ uint32_t x1eGmuGetMaxAllowedOpp()
+@@ -1746,7 +1770,6 @@ bool x1eGmuIsGxPowered()
+ void x1eGmuPreSystemSleep()
+ {
+     __atomic_store_n(&gGmu.systemSleeping, true, __ATOMIC_RELEASE);
+-    wakeupDcvsThread();
+ }
+ 
+ void x1eGmuPostSystemWake()
+@@ -1755,10 +1778,171 @@ void x1eGmuPostSystemWake()
+     wakeupDcvsThread();
+ }
+ 
++bool x1eGmuSystemSleepGateClocks(bool sleep)
++{
++    if (!gGmu.gpuccVa)
++        return false;
++    if (sleep) {
++        if (__atomic_load_n(&gX1EGpuSleepClkGate, __ATOMIC_ACQUIRE) == 0 || gGmu.sleepClksGated)
++            return true;
++        if (x1eGmuIsGxPowered())
++            return false;
++        /* R2: 关时钟前先执行 Linux a6xx_rpmh_stop 序列，通知 GPU RSCC/PDC 进入 sleep 撤销 GPU RPMh 投票 */
++        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) != 0 && !gGmu.rsccStopped &&
++            gGmu.gmuCore.va && gGmu.rscc.va) {
++            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u);
++            __asm__ volatile("dsb sy" ::: "memory");
++            bool stopped = false;
++            uint32_t st0 = 0u;
++            for (unsigned i = 0u; i < 1000u; i++) {
++                st0 = rd32(gGmu.rscc.va, kRsccStatus0Drv0 * 4u);
++                if ((st0 & (1u << 16)) != 0u) {
++                    stopped = true;
++                    break;
++                }
++                IODelay(10);
++            }
++            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
++            __asm__ volatile("dsb sy" ::: "memory");
++            gGmu.rsccLastStatus0 = st0;
++            gGmu.rsccStopped = true;
++            if (stopped) {
++                gGmu.rsccStopOk++;
++                IOLog("[x1e-gpu] RSCC PDC sleep ok (status0=%#x)\n", st0);
++            } else {
++                gGmu.rsccStopFail++;
++                IOLog("[x1e-gpu] RSCC PDC sleep timeout (status0=%#x)\n", st0);
++            }
++        }
++        (void)gGmu.gccGpu.open(kGccGpuPhys, kGccGpuBytes);
++        auto clrBit0 = [](volatile uint32_t *base, uint32_t off) {
++            if (!base) return;
++            uint32_t v = rd32(base, off);
++            if (v != 0xFFFFFFFFu && (v & 1u) != 0u)
++                wr32(base, off, v & ~1u);
++        };
++        /* M3: GX 断电且 CM3 复位后关闭非保留时钟分支与 DDR/MEMNOC 投票时钟（保留 CX_GDSC 与 SMMU CB0） */
++        clrBit0(gGmu.gpuccVa, kCcCxGmuCbcr);
++        clrBit0(gGmu.gpuccVa, kCcDemetCbcr);
++        clrBit0(gGmu.gpuccVa, kCcHubCxIntCbcr);
++        clrBit0(gGmu.gpuccVa, kCcCxoCbcr);
++        if (gGmu.gccGpu.va) {
++            clrBit0(gGmu.gccGpu.va, kGccDdrssGpuAxiOff);
++            clrBit0(gGmu.gccGpu.va, kGccMemnocGfxOff);
++        }
++        /* R4.0: mode>=2 时将 GPU_CC CX_GDSC (0x9108) 切入 HW_CTRL 允许硬件随 CX 自动塌陷 */
++        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) >= 2 && !gGmu.cxGdscHwSet) {
++            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
++            if (cxv != 0xFFFFFFFFu) {
++                gGmu.cxGdscSaved = cxv;
++                wr32(gGmu.gpuccVa, kCcCxGdscr, cxv | (1u << 1));
++                gGmu.cxGdscSleepVal = rd32(gGmu.gpuccVa, kCcCxGdscr);
++                gGmu.cxGdscHwSet = true;
++            }
++        }
++        gGmu.sleepClksGated = true;
++        return true;
++    }
++
++    if (!gGmu.sleepClksGated)
++        return true;
++    if (gGmu.cxGdscHwSet) {
++        wr32(gGmu.gpuccVa, kCcCxGdscr, gGmu.cxGdscSaved);
++        for (unsigned w = 0u; w < 500u; w++) {
++            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
++            if (cxv != 0xFFFFFFFFu && (cxv & 0x80000000u) != 0u)
++                break;
++            IODelay(2);
++        }
++        gGmu.cxGdscHwSet = false;
++    }
++    auto setBit0 = [](volatile uint32_t *base, uint32_t off) {
++        if (!base) return;
++        uint32_t v = rd32(base, off);
++        if (v != 0xFFFFFFFFu && (v & 1u) == 0u)
++            wr32(base, off, v | 1u);
++    };
++    if (gGmu.gccGpu.va) {
++        setBit0(gGmu.gccGpu.va, kGccMemnocGfxOff);
++        setBit0(gGmu.gccGpu.va, kGccDdrssGpuAxiOff);
++    }
++    setBit0(gGmu.gpuccVa, kCcCxoCbcr);
++    setBit0(gGmu.gpuccVa, kCcHubCxIntCbcr);
++    setBit0(gGmu.gpuccVa, kCcDemetCbcr);
++    setBit0(gGmu.gpuccVa, kCcCxGmuCbcr);
++    for (unsigned w = 0u; w < 500u; w++) {
++        uint32_t cbcr = rd32(gGmu.gpuccVa, kCcCxGmuCbcr);
++        if (cbcr != 0xFFFFFFFFu && (cbcr & 0x80000000u) == 0u)
++            break;
++        IODelay(1);
++    }
++    gGmu.sleepClksGated = false;
++    /* R2: 恢复时钟后执行 Linux a6xx_rpmh_start 序列，将 GPU RSCC/PDC 唤醒回运行态 */
++    if (gGmu.rsccStopped && gGmu.gmuCore.va && gGmu.rscc.va) {
++        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u << 1);
++        __asm__ volatile("dsb sy" ::: "memory");
++        bool acked = false;
++        uint32_t ack = 0u;
++        for (unsigned i = 0u; i < 1000u; i++) {
++            ack = gmuRd(gGmu.gmuCore.va, kGmuRsccControlAck);
++            if ((ack & (1u << 1)) != 0u) {
++                acked = true;
++                break;
++            }
++            IODelay(10);
++        }
++        bool idle = false;
++        if (acked) {
++            for (unsigned i = 0u; i < 1000u; i++) {
++                if (rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u) == 0u) {
++                    idle = true;
++                    break;
++                }
++                IODelay(10);
++            }
++        }
++        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
++        __asm__ volatile("dsb sy" ::: "memory");
++        gGmu.rsccLastAck = ack;
++        gGmu.rsccStopped = false;
++        if (acked && idle) {
++            gGmu.rsccStartOk++;
++            IOLog("[x1e-gpu] RSCC PDC wake ok (ack=%#x)\n", ack);
++        } else {
++            gGmu.rsccStartFail++;
++            IOLog("[x1e-gpu] RSCC PDC wake timeout (ack=%#x idle=%d)\n", ack, idle ? 1 : 0);
++        }
++    }
++    return true;
++}
++
++void x1eGmuFormatRsccStats(char *buf, size_t len)
++{
++    if (!buf || len == 0u)
++        return;
++    snprintf(buf, len,
++             "mode=%d stopped=%d stop_ok=%llu stop_fail=%llu start_ok=%llu start_fail=%llu status0=%#x ack=%#x cx_gdsc=%#x(slp=%#x)",
++             __atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE),
++             gGmu.rsccStopped ? 1 : 0,
++             static_cast<unsigned long long>(gGmu.rsccStopOk),
++             static_cast<unsigned long long>(gGmu.rsccStopFail),
++             static_cast<unsigned long long>(gGmu.rsccStartOk),
++             static_cast<unsigned long long>(gGmu.rsccStartFail),
++             gGmu.rsccLastStatus0, gGmu.rsccLastAck,
++             gGmu.gpuccVa ? rd32(gGmu.gpuccVa, kCcCxGdscr) : 0u,
++             gGmu.cxGdscSleepVal);
++}
++
+ void x1eGmuStartDcvs()
+ {
+     uint32_t wantDcvs = 0u;
+     PE_parse_boot_argn("x1e-gpu-dcvs", &wantDcvs, sizeof(wantDcvs));
++    uint32_t sleepClkArg = 0u;
++    if (PE_parse_boot_argn("x1e-gpu-sleep-clk", &sleepClkArg, sizeof(sleepClkArg)))
++        __atomic_store_n(&gX1EGpuSleepClkGate, sleepClkArg ? 1 : 0, __ATOMIC_RELEASE);
++    uint32_t rsccSleepArg = 2u;
++    if (PE_parse_boot_argn("x1e-gpu-rscc-sleep", &rsccSleepArg, sizeof(rsccSleepArg)) && rsccSleepArg <= 2u)
++        __atomic_store_n(&gX1EGpuRsccSleep, static_cast<int32_t>(rsccSleepArg), __ATOMIC_RELEASE);
+     uint32_t slumberArg = 0u;
+     PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
+     __atomic_store_n(&gX1EGpuSlumberMode, slumberArg ? 1 : 0, __ATOMIC_RELEASE);
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
+index 32c36f7..d287e2b 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
+@@ -6,6 +6,7 @@
+ #ifndef X1E_ADRENO_GMU_H
+ #define X1E_ADRENO_GMU_H
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ // Runs Stage 4.3a after Stage 4.2 has powered GPU_CX_GDSC and started
+@@ -43,6 +44,8 @@ bool     x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback = null
+ bool     x1eGmuIsGxPowered();
+ void     x1eGmuPreSystemSleep();
+ void     x1eGmuPostSystemWake();
++bool     x1eGmuSystemSleepGateClocks(bool sleep);
++void     x1eGmuFormatRsccStats(char *buf, size_t len);
+ 
+ struct X1EGpuFuseInfo {
+     bool     fuseReadOk;
+@@ -69,6 +72,8 @@ extern volatile int32_t gX1EGpuComputeBoost;
+ extern volatile int32_t gX1EDdrBwFloor;
+ extern volatile int32_t gX1EGpuSlumberMode;
+ extern volatile int32_t gX1EGpuSlumberMs;
++extern volatile int32_t gX1EGpuSleepClkGate;
++extern volatile int32_t gX1EGpuRsccSleep;
+ extern volatile int32_t gX1EGpuOcMaxOpp;
+ extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
+ 
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index bd79092..e74b081 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -2127,6 +2127,31 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_stats,
+                   x1eGpuSlumberStatsSysctl, "A",
+                   "X1E G-2a: GMU Slumber statistics and live GX power state");
+ 
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_sleep_clk,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  const_cast<int32_t *>(&gX1EGpuSleepClkGate), (0 << 16) | 1,
++                  x1eGpuDcvsSysctl, "I",
++                  "X1E M3: gate GPU non-retained & DDR/MEMNOC clocks in system sleep (0=off, 1=on)");
++
++static int x1eGpuRsccStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    if (req->newptr)
++        return EPERM;
++    char buf[192] = {};
++    x1eGmuFormatRsccStats(buf, sizeof(buf));
++    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_rscc_sleep,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  const_cast<int32_t *>(&gX1EGpuRsccSleep), (0 << 16) | 2,
++                  x1eGpuDcvsSysctl, "I",
++                  "X1E R2/R4.0: GPU RSCC/PDC sleep (0=off, 1=RSCC PDC_SLEEP, 2=+CX_GDSC HW_CTRL)");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_rscc_stats,
++                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0,
++                  x1eGpuRsccStatsSysctl, "A",
++                  "X1E R2: GPU RSCC/PDC sleep stop/start telemetry");
++
+ static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)arg1;
+@@ -2240,6 +2265,9 @@ void x1eAdrenoServicePublish()
+         sysctl_register_oid(&sysctl__debug_x1e_llcc_probe);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_stats);
++        sysctl_register_oid(&sysctl__debug_x1e_gpu_sleep_clk);
++        sysctl_register_oid(&sysctl__debug_x1e_gpu_rscc_sleep);
++        sysctl_register_oid(&sysctl__debug_x1e_gpu_rscc_stats);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_batch);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_oc_max_opp);
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Engine.h b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+index 521754c..0ff41df 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Engine.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+@@ -238,6 +238,12 @@ struct EngineState {
+     volatile uint32_t sysErrCode = 0u;
+     uint32_t          resetCount = 0u;
+     uint32_t          consecResetFail = 0u;
++    volatile uint32_t sleepMode     = 0u;   // off until switched on
++    volatile uint32_t sleeping      = 0u;
++    volatile uint64_t sleepOffOk    = 0u;
++    volatile uint64_t sleepSkipBusy = 0u;
++    volatile uint64_t sleepFail     = 0u;
++    volatile uint64_t lastSleepMs   = 0u;
+     thread_call_t     idleCall = nullptr;
+     uint32_t          idleTimeoutMs = 0u;
+     bool              idleBootParsed = false;
+@@ -2830,6 +2836,135 @@ static void scheduleIdleCollapseLocked()
+     }
+ }
+ 
++/* 系统深睡彻底断电 VPU：折断 MVS0/MVS0C GDSC、停 481MHz PLL0 并执行 PAS_SHUTDOWN(9)，醒后按需拉起 */
++static int powerDownForSleepLocked(bool force)
++{
++    if (!gVpu.clocksUp && !gVpu.fwAuthed && !gVpu.sysReady) {
++        return 0;
++    }
++    if (!force) {
++        for (uint32_t i = 0; i < kMaxSessions; ++i) {
++            if (gVpu.sess[i].active) {
++                __atomic_add_fetch(&gVpu.sleepSkipBusy, 1ULL, __ATOMIC_RELAXED);
++                IOLog("[x1e-vpu33] sleep power-off skipped: active enc session %u\n", i);
++                return -16;
++            }
++        }
++        for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
++            if (gDecSess[i] && gDecSess[i]->active && gDecSess[i]->stage != DecStage::Faulted) {
++                __atomic_add_fetch(&gVpu.sleepSkipBusy, 1ULL, __ATOMIC_RELAXED);
++                IOLog("[x1e-vpu33] sleep power-off skipped: active dec session %u (stage=%d)\n",
++                      i, static_cast<int>(gDecSess[i]->stage));
++                return -16;
++            }
++        }
++    }
++
++    const uint64_t t0Us = nowUs();
++    for (uint32_t i = 0; i < EngineState::kMaxMailboxes; ++i) {
++        gVpu.mboxes[i].inUse = false;
++        gVpu.mboxes[i].sid   = 0u;
++        gVpu.mboxes[i].head  = 0u;
++        gVpu.mboxes[i].tail  = 0u;
++        gVpu.mboxes[i].count = 0u;
++    }
++
++    uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
++    const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
++    IODelay(1000);
++
++    if (gVpu.fwAuthed) {
++        if (!collapsedOk) {
++            __atomic_add_fetch(&gVpu.sleepFail, 1ULL, __ATOMIC_RELAXED);
++            IOLog("[x1e-vpu33] sleep power-off ABORT PAS_SHUTDOWN: GDSCs not collapsed mvs0c=%#x mvs0=%#x\n",
++                  mvs0cGdsc, mvs0Gdsc);
++            return -5;
++        }
++        ScmResult rShut = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN,
++                                   qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
++                                   X1E_VPU33_PAS_ID, 0, 0, 0);
++        IOLog("[x1e-vpu33] sleep PAS_SHUTDOWN(9) x0=%lld x1=%#llx\n",
++              (long long)rShut.x0, (unsigned long long)rShut.x1);
++        IODelay(2000);
++        if (rShut.x0 != 0) {
++            __atomic_add_fetch(&gVpu.sleepFail, 1ULL, __ATOMIC_RELAXED);
++            return -5;
++        }
++    }
++
++    gVpu.clocksUp   = false;
++    gVpu.fwAuthed   = false;
++    gVpu.ctrlInited = false;
++    gVpu.fwBooted   = false;
++    gVpu.sysReady   = false;
++    gVpu.stage      = 0;
++    gVpu.mvs0Mhz    = 0u;
++    gVpu.ctrlStatus = 0u;
++    gVpu.sysErrCode = 0u;
++    snprintf(gVpu.detail, sizeof(gVpu.detail), "SLEEP_OFF mvs0c=%#x mvs0=%#x", mvs0cGdsc, mvs0Gdsc);
++
++    if (gVpu.ucMapped) {
++        x1e_hfi_queues_init(&gVpu.qctx);
++        cacheCleanRange(gVpu.queueBuf.va, X1E_HFI_UC_REGION_BYTES);
++    }
++
++    const uint64_t dtMs = (nowUs() - t0Us) / 1000ULL;
++    __atomic_store_n(&gVpu.lastSleepMs, dtMs, __ATOMIC_RELEASE);
++    __atomic_add_fetch(&gVpu.sleepOffOk, 1ULL, __ATOMIC_RELAXED);
++    IOLog("[x1e-vpu33] sleep power-off OK in %llu ms (mvs0c=%#x mvs0=%#x)\n",
++          static_cast<unsigned long long>(dtMs), mvs0cGdsc, mvs0Gdsc);
++    return 0;
++}
++
++static inline void prepareForSystemSleep()
++{
++    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
++    if (!p || !p->lock) return;
++    if (__atomic_load_n(&p->sleepMode, __ATOMIC_ACQUIRE) == 0u) return;
++    IOLockLock(p->lock);
++    __atomic_store_n(&p->sleeping, 1u, __ATOMIC_RELEASE);
++    (void)powerDownForSleepLocked(false);
++    IOLockUnlock(p->lock);
++}
++
++static inline void resumeFromSystemSleep()
++{
++    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
++    if (!p) return;
++    /* 醒后采用按需拉起策略：仅清除 sleeping 标记，待真正有编解码请求时由 ensureReadyLocked() 自动上电 */
++    __atomic_store_n(&p->sleeping, 0u, __ATOMIC_RELEASE);
++}
++
++static inline uint32_t getSleepMode()
++{
++    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
++    return p ? __atomic_load_n(&p->sleepMode, __ATOMIC_ACQUIRE) : 0u;
++}
++
++static inline void setSleepMode(uint32_t mode)
++{
++    initLock();
++    __atomic_store_n(&gVpu.sleepMode, mode ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
++static inline void formatSleepStats(char *buf, size_t cap)
++{
++    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
++    if (!p) {
++        snprintf(buf, cap, "mode=1 slp=0 ready=0 clk=0 fw=0 off_ok=0 skip_busy=0 fail=0 last_ms=0");
++        return;
++    }
++    snprintf(buf, cap,
++             "mode=%u slp=%u ready=%u clk=%u fw=%u off_ok=%llu skip_busy=%llu fail=%llu last_ms=%llu",
++             __atomic_load_n(&p->sleepMode, __ATOMIC_ACQUIRE),
++             __atomic_load_n(&p->sleeping, __ATOMIC_ACQUIRE),
++             p->sysReady ? 1u : 0u, p->clocksUp ? 1u : 0u, p->fwAuthed ? 1u : 0u,
++             static_cast<unsigned long long>(__atomic_load_n(&p->sleepOffOk, __ATOMIC_RELAXED)),
++             static_cast<unsigned long long>(__atomic_load_n(&p->sleepSkipBusy, __ATOMIC_RELAXED)),
++             static_cast<unsigned long long>(__atomic_load_n(&p->sleepFail, __ATOMIC_RELAXED)),
++             static_cast<unsigned long long>(__atomic_load_n(&p->lastSleepMs, __ATOMIC_RELAXED)));
++}
++
+ /* =========================================================================
+  * Public APIs (called from X1EGopDisplay sysctls & X1EVideoParavirt host UC)
+  * ========================================================================= */
+@@ -2890,6 +3025,8 @@ static inline int handleSysctlCtrl(int32_t cmd)
+         rc = ensureReadyLocked();
+         if (rc == 0) rc = runDecSelfTestLocked(false);
+         if (rc == 0) rc = runDecSelfTestLocked(true);
++    } else if (cmd == 98) {
++        rc = powerDownForSleepLocked(false);
+     } else if (cmd == 99) {
+         cancelIdleCollapseLocked();
+         rc = resetVpuHardwareLocked(true);
+diff --git a/tools/stage1-kc/native-wifi/X1EApple80211.cpp b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+index 09884bf..c2d3f02 100644
+--- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
++++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+@@ -1263,3 +1263,9 @@ extern "C" void x1e_a80211_link_update(const nw_wifi_status *status)
+         return;
+     link_signal(status->signal_dbm);
+ }
++
++extern "C" void x1e_a80211_sleep_quiesce(void)
++{
++    if (gCachedScan)
++        thread_call_cancel(gCachedScan);
++}
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index a6b837d..b1185f1 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -47,6 +47,8 @@ extern "C" {
+ #include <libkern/c++/OSString.h>
+ #include "X1EWifiEthernet.h"
+ #include "X1EWifiAwdl.h"
++#include "X1EWifiSleepMask.h"
++#include "../native-display/X1EPlatformShared.h"
+ 
+ // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
+ extern "C" {
+@@ -60,6 +62,7 @@ void x1e_a80211_connect_done(int result);
+ void x1e_a80211_link_lost(int reason);
+ void x1e_a80211_link_update(const struct nw_wifi_status *status);
+ void x1e_a80211_driver_available(void);
++void x1e_a80211_sleep_quiesce(void);
+ 
+ // W9: GICv3 SPI attach (ArmCpu kext) + thread scheduling & preemption hooks for real-IRQ worker loop.
+ extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+@@ -589,6 +592,322 @@ volatile uint32_t gMsiIrqEmpty = 0;
+ uint32_t gMsiReadback = 0;
+ uint64_t gMsiRouter = 0;
+ 
++// S2idle sleep state & PCIe4 PM snapshot (heap-allocated to protect 26C60 __DATA headroom)
++x1e_wifi_sleep::State gWifiSleepState;
++volatile uint32_t gWifiWorkerAck = 0;
++volatile uint32_t gWifiTxPaused = 0;
++volatile uint32_t gWifiPmFaulted = 0;
++volatile uint32_t gWifiM3Active = 0;
++volatile int32_t  gWifiM3Sleep = 0;  // 1 = the Wi-Fi chip rests in M3 while the laptop sleeps
++volatile uint32_t gWifiPmDown = 0;   // the sleep step ran, so the wake step has work to do
++volatile int32_t  gWifiBmeSleep = 0; // default 0 (pr29-bak proven M3-only path; set 1 for A/B)
++volatile int32_t  gWifiD3Sleep = 0;  // default 0 (pr29-bak proven M3-only path; set 1 for A/B)
++
++struct WifiPmSnap {
++    uint16_t rpPcie, epPcie, rpL1ss, epL1ss, epPmCap;
++    uint16_t rpDevCtl2, epDevCtl2, rpLnkCtl, epLnkCtl, epPmcs;
++    uint32_t rpL1ssCtl1, epL1ssCtl1;
++    uint32_t epCmd, epBar0Lo, epBar0Hi;
++    uint32_t bmeCleared, d3Entered, savedValid;
++    uint32_t suspends, resumes, faults;
++};
++WifiPmSnap *gWifiPmSnap = nullptr;
++
++uint16_t pcieFindCap(Map &w, uint8_t capId)
++{
++    if (!(w.r32(0x04) & (1u << 20)))
++        return 0;
++    uint8_t ptr = static_cast<uint8_t>(w.r32(0x34) & 0xFCu);
++    for (int n = 0; n < 48 && ptr >= 0x40u; ++n) {
++        uint32_t hdr = w.r32(ptr);
++        if ((hdr & 0xFFu) == capId)
++            return ptr;
++        ptr = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
++    }
++    return 0;
++}
++
++uint16_t pcieFindExtCap(Map &w, uint16_t extId)
++{
++    uint16_t ptr = 0x100u;
++    for (int n = 0; n < 64 && ptr >= 0x100u && ptr < 0xFFCu; ++n) {
++        uint32_t hdr = w.r32(ptr);
++        if (hdr == 0 || hdr == 0xFFFFFFFFu)
++            break;
++        if ((hdr & 0xFFFFu) == extId)
++            return ptr;
++        ptr = static_cast<uint16_t>((hdr >> 20) & 0xFFCu);
++    }
++    return 0;
++}
++
++uint16_t pcieR16(Map &w, uint16_t off)
++{
++    uint32_t v = w.r32(off & ~3u);
++    return static_cast<uint16_t>((off & 2u) ? (v >> 16) : (v & 0xFFFFu));
++}
++
++void pcieW16(Map &w, uint16_t off, uint16_t val)
++{
++    uint32_t a = off & ~3u;
++    uint32_t v = w.r32(a);
++    if (off & 2u)
++        v = (v & 0x0000FFFFu) | (static_cast<uint32_t>(val) << 16);
++    else
++        v = (v & 0xFFFF0000u) | val;
++    w.w32(a, v);
++}
++
++void pcieSetupAtuOb0()
++{
++    if (!(gAtu.r32(0x4) & 0x80000000u)) {
++        gAtu.w32(0x8, uint32_t(kMemWinBase));
++        gAtu.w32(0xC, 0);
++        gAtu.w32(0x10, uint32_t(kMemWinLimit));
++        gAtu.w32(0x14, uint32_t(kMemWinBase));
++        gAtu.w32(0x18, 0);
++        gAtu.w32(0x0, 0);
++        gAtu.w32(0x4, 0x80000000u);
++    }
++}
++
++void pcieApplyAspmL1ss(bool logIt)
++{
++    const uint16_t rpPcie = pcieFindCap(gDbi, 0x10u), epPcie = pcieFindCap(gCfg, 0x10u);
++    const uint16_t rpL1ss = pcieFindExtCap(gDbi, 0x001Eu), epL1ss = pcieFindExtCap(gCfg, 0x001Eu);
++    if (!rpPcie || !epPcie)
++        return;
++    if ((gDbi.r32(rpPcie + 0x24u) & (1u << 11)) && (gCfg.r32(epPcie + 0x24u) & (1u << 11))) {
++        pcieW16(gDbi, rpPcie + 0x28u, pcieR16(gDbi, rpPcie + 0x28u) | (1u << 10));
++        pcieW16(gCfg, epPcie + 0x28u, pcieR16(gCfg, epPcie + 0x28u) | (1u << 10));
++    }
++    pcieW16(gDbi, rpPcie + 0x10u, pcieR16(gDbi, rpPcie + 0x10u) & ~0x3u);
++    pcieW16(gCfg, epPcie + 0x10u, pcieR16(gCfg, epPcie + 0x10u) & ~0x3u);
++    if (rpL1ss && epL1ss) {
++        uint32_t common = gDbi.r32(rpL1ss + 0x04u) & gCfg.r32(epL1ss + 0x04u) & 0x0Fu;
++        if (common) {
++            gDbi.w32(rpL1ss + 0x08u, (gDbi.r32(rpL1ss + 0x08u) & ~0x0Fu) | common);
++            gCfg.w32(epL1ss + 0x08u, (gCfg.r32(epL1ss + 0x08u) & ~0x0Fu) | common);
++        }
++    }
++    if ((gDbi.r32(rpPcie + 0x0Cu) & (2u << 10)) && (gCfg.r32(epPcie + 0x0Cu) & (2u << 10))) {
++        pcieW16(gDbi, rpPcie + 0x10u, (pcieR16(gDbi, rpPcie + 0x10u) & ~0x3u) | 0x2u);
++        pcieW16(gCfg, epPcie + 0x10u, (pcieR16(gCfg, epPcie + 0x10u) & ~0x3u) | 0x2u);
++        if (logIt)
++            xlog("PCIe4 ASPM L1%s enabled\n", (rpL1ss && epL1ss) ? "+L1SS" : "");
++    }
++}
++
++uint32_t wifiDbiR32(void *, uint32_t off) { return gDbi.r32(off); }
++void wifiDbiW32(void *, uint32_t off, uint32_t val) { gDbi.w32(off, val); }
++void wifiDbiBarrier() { __asm__ volatile("dsb sy" ::: "memory"); }
++const x1e_wifi_sleep::RegOps kWifiSleepOps = { nullptr, wifiDbiR32, wifiDbiW32, wifiDbiBarrier };
++
++void wifiPreSleep()
++{
++    if (!gDbi.va || !gCfg.va || __atomic_load_n(&gWifiM3Sleep, __ATOMIC_ACQUIRE) == 0)
++        return;
++    __atomic_store_n(&gWifiPmDown, 1u, __ATOMIC_RELEASE);
++    const uint64_t t0 = pNowMs();
++    __atomic_store_n(&gWifiTxPaused, 1u, __ATOMIC_RELEASE);
++    x1e_a80211_sleep_quiesce();
++    x1e_wifi_awdl_sleep_quiesce();
++    x1e_wifi_awdl_radio_power(0);
++
++    // Match proven X1EWifi.cpp.pr29-bak: stop radio (dev_close) before MHI M3 enter.
++    nw_wifi_power(0);
++    wifiWake();
++    uint32_t radioStopped = 0u;
++    for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
++        nw_wifi_status st = {};
++        nw_wifi_status_get(&st);
++        if (st.state == NW_STA_OFF) {
++            radioStopped = 1u;
++            break;
++        }
++        wifiWake();
++        IOSleep(10);
++    }
++    if (radioStopped) {
++        IOSleep(30);
++    }
++
++    // Request MHI M3 on the worker thread BEFORE parking it or masking iMSI.
++    uint32_t m3Ok = 0u, m3State = 0u;
++    struct nw_wifi_m3_info m3Info = {};
++    if (!__atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE)) {
++        nw_wifi_m3_request(1);
++        wifiWake();
++        for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
++            m3State = (uint32_t)nw_wifi_m3_state(&m3Info);
++            if (m3State == NW_WIFI_M3_SUSPENDED || m3State == NW_WIFI_M3_ERROR)
++                break;
++            wifiWake();
++            IOSleep(10);
++        }
++        if (m3State == NW_WIFI_M3_SUSPENDED) {
++            m3Ok = 1u;
++            __atomic_store_n(&gWifiM3Active, 1u, __ATOMIC_RELEASE);
++        } else {
++            nw_wifi_m3_request(0);
++            __atomic_store_n(&gWifiM3Active, 0u, __ATOMIC_RELEASE);
++        }
++    }
++
++    __atomic_store_n(&gWifiSleepState.sleeping, 1u, __ATOMIC_RELEASE);
++    wifiWake();
++
++    // Wait up to 500 ms for the worker to park without touching BAR0/DBI/CFG.
++    uint32_t ack = 0u;
++    for (int i = 0; i < 100; ++i) {
++        ack = __atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE);
++        if (ack)
++            break;
++        IOSleep(5);
++    }
++
++    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
++    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
++    const uint32_t drained = x1e_wifi_sleep::enterSleep(&gWifiSleepState, &kWifiSleepOps, attached, fallback, &gMsiPending);
++
++    uint32_t bmeCleared = 0u, d3Entered = 0u;
++    if (WifiPmSnap *s = gWifiPmSnap) {
++        s->epCmd = gCfg.r32(0x04) & 0xffffu;
++        s->epBar0Lo = gCfg.r32(0x10);
++        s->epBar0Hi = gCfg.r32(0x14);
++        s->rpPcie = pcieFindCap(gDbi, 0x10u);
++        s->epPcie = pcieFindCap(gCfg, 0x10u);
++        s->rpL1ss = pcieFindExtCap(gDbi, 0x001Eu);
++        s->epL1ss = pcieFindExtCap(gCfg, 0x001Eu);
++        s->epPmCap = pcieFindCap(gCfg, 0x01u);
++        if (s->rpPcie) {
++            s->rpDevCtl2 = pcieR16(gDbi, s->rpPcie + 0x28u);
++            s->rpLnkCtl = pcieR16(gDbi, s->rpPcie + 0x10u);
++        }
++        if (s->epPcie) {
++            s->epDevCtl2 = pcieR16(gCfg, s->epPcie + 0x28u);
++            s->epLnkCtl = pcieR16(gCfg, s->epPcie + 0x10u);
++        }
++        if (s->rpL1ss)
++            s->rpL1ssCtl1 = gDbi.r32(s->rpL1ss + 0x08u);
++        if (s->epL1ss)
++            s->epL1ssCtl1 = gCfg.r32(s->epL1ss + 0x08u);
++        if (s->epPmCap)
++            s->epPmcs = pcieR16(gCfg, s->epPmCap + 0x04u);
++        s->bmeCleared = 0u;
++        s->d3Entered = 0u;
++        s->savedValid = 1u;
++        if (__atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE) && (s->epCmd & 0x4u)) {
++            gCfg.w32(0x04, s->epCmd & ~0x4u);
++            s->bmeCleared = 1u;
++            bmeCleared = 1u;
++        }
++        if (__atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE) && m3Ok && s->epPmCap) {
++            const uint32_t id = gCfg.r32(0x0);
++            if (id == 0x110717cbu) {
++                pcieW16(gCfg, s->epPmCap + 0x04u, (s->epPmcs & ~0x3u) | 0x3u);
++                IOSleep(12);
++                s->d3Entered = 1u;
++                d3Entered = 1u;
++            }
++        }
++        s->suspends++;
++    }
++    IOLog("[x1e-wifi-pm] PreSleep done in %llu ms (roff=%u m3=%u/st=%u/ds=%u/pm=%#x/e=%d ack=%u attached=%u drained=%#x bme_clr=%u d3=%u)\n",
++          static_cast<unsigned long long>(pNowMs() - t0),
++          radioStopped, m3Ok, m3State, m3Info.dev_state, m3Info.pm_state, m3Info.last_err,
++          ack, attached ? 1u : 0u, drained, bmeCleared, d3Entered);
++}
++
++void wifiPostWake()
++{
++    if (!gDbi.va || !gCfg.va || __atomic_exchange_n(&gWifiPmDown, 0u, __ATOMIC_ACQ_REL) == 0u)
++        return;
++    const uint64_t t0 = pNowMs();
++    WifiPmSnap *s = gWifiPmSnap;
++    uint32_t d3Was = 0u;
++    if (s && s->savedValid && s->d3Entered && s->epPmCap) {
++        d3Was = 1u;
++        pcieW16(gCfg, s->epPmCap + 0x04u, s->epPmcs & ~0x3u);
++        IOSleep(12);
++        s->d3Entered = 0u;
++    }
++    const uint32_t lnk = gDbi.r32(0x80) >> 16;
++    const uint32_t id = gCfg.r32(0x0);
++    if (!(lnk & 0x2000u) || id != 0x110717cbu) {
++        __atomic_store_n(&gWifiPmFaulted, 1u, __ATOMIC_RELEASE);
++        if (s)
++            s->faults++;
++        IOLog("[x1e-wifi-pm] PostWake LINK FAULT: LNKSTA=%#x id=%#x; keeping worker parked\n", lnk, id);
++        return;
++    }
++    if (d3Was || (s && s->bmeCleared)) {
++        pcieSetupAtuOb0();
++        if (s && s->savedValid) {
++            if (s->epBar0Lo) {
++                gCfg.w32(0x10, s->epBar0Lo);
++                gCfg.w32(0x14, s->epBar0Hi);
++            }
++            gCfg.w32(0x04, (s->epCmd ? s->epCmd : 0x6u) | 0x6u);
++            s->bmeCleared = 0u;
++            pcieApplyAspmL1ss(false);
++        } else {
++            uint32_t cmd = gCfg.r32(0x04) & 0xffffu;
++            gCfg.w32(0x04, cmd | 0x6u);
++        }
++    }
++    if (s)
++        s->resumes++;
++    // Unconditionally restore DWC iMSI match registers after wake
++    if (gMsiAddr) {
++        gDbi.w32(0x820, gMsiAddr);
++        gDbi.w32(0x824, 0);
++        gDbi.w32(0x828, 0xffffffffu);
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++    const bool m3Was = __atomic_exchange_n(&gWifiM3Active, 0u, __ATOMIC_ACQ_REL) != 0u;
++    struct nw_wifi_m3_info m3Info = {};
++    if (m3Was) {
++        nw_wifi_m3_request(0);
++    }
++    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
++    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
++    const uint32_t latched = x1e_wifi_sleep::exitSleep(&gWifiSleepState, &kWifiSleepOps, attached, fallback, &gMsiPending);
++    wifiWake();
++    uint32_t m3ExitState = 0u;
++    if (m3Was) {
++        for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
++            m3ExitState = (uint32_t)nw_wifi_m3_state(&m3Info);
++            if (m3ExitState == NW_WIFI_M3_AWAKE || m3ExitState == NW_WIFI_M3_ERROR)
++                break;
++            wifiWake();
++            IOSleep(10);
++        }
++    }
++    // Restore radio after M3 exit (matches X1EWifi.cpp.pr29-bak)
++    nw_wifi_power(1);
++    wifiWake();
++    uint32_t radioOn = 0u;
++    for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
++        nw_wifi_status st = {};
++        nw_wifi_status_get(&st);
++        if (st.state != NW_STA_OFF) {
++            radioOn = 1u;
++            break;
++        }
++        wifiWake();
++        IOSleep(10);
++    }
++    const uint32_t en = gDbi.r32(0x828);
++    const uint32_t msk = gDbi.r32(0x82cu);
++    __atomic_store_n(&gWifiTxPaused, 0u, __ATOMIC_RELEASE);
++    x1e_wifi_awdl_radio_power(1);
++    wifiWake();
++    IOLog("[x1e-wifi-pm] PostWake done in %llu ms (lnk=%#x id=%#x d3=%u latched=%#x m3=%u/st=%u/ds=%u/pm=%#x/e=%d ron=%u en=%#x msk=%#x)\n",
++          static_cast<unsigned long long>(pNowMs() - t0),
++          lnk, id, d3Was, latched, m3Was ? 1u : 0u, m3ExitState, m3Info.dev_state, m3Info.pm_state, m3Info.last_err, radioOn, en, msk);
++}
++
+ void msiIrq(void *)
+ {
+     const uint32_t status = gDbi.r32(0x830);
+@@ -598,7 +917,7 @@ void msiIrq(void *)
+         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
+         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
+         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
+-    } else {
++    } else if (!__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE)) {
+         const uint32_t empty = gMsiIrqEmpty + 1u;
+         gMsiIrqEmpty = empty;
+         if (empty > 100000u) {
+@@ -1138,6 +1457,9 @@ int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
+ void ethMbufRelease(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
+ int ethOutput(mbuf_t packet)
+ {
++    if (__atomic_load_n(&gWifiTxPaused, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE))
++        return ENETDOWN;
+     const size_t length = mbuf_pkthdr_len(packet);
+     const int r = nw_wifi_tx_packet(packet, length, ethMbufRead, ethMbufRelease);
+     if (!r)
+@@ -1303,6 +1625,48 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_power, CTLTYPE_STRING | CTLFLAG_RD
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                   nullptr, 0, statsSysctl, "", "X1E W10: Wi-Fi IRQ, worker, DMA, buffer & ring telemetry");
+ 
++int wifiM3SleepSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    int val = __atomic_load_n(&gWifiM3Sleep, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(nullptr, &val, 0, req);
++    if (err || !req->newptr)
++        return err;
++    if (val != 0 && val != 1)
++        return EINVAL;
++    __atomic_store_n(&gWifiM3Sleep, val, __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_m3_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiM3SleepSysctl, "I", "Wi-Fi chip in M3 during sleep (0/1)");
++
++int wifiBmeSleepSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    int val = __atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(nullptr, &val, 0, req);
++    if (err || !req->newptr)
++        return err;
++    if (val != 0 && val != 1)
++        return EINVAL;
++    __atomic_store_n(&gWifiBmeSleep, val, __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_bme_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiBmeSleepSysctl, "I", "X1E S2idle: clear WCN7850 Bus Master during sleep (0/1)");
++
++int wifiD3SleepSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    int val = __atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(nullptr, &val, 0, req);
++    if (err || !req->newptr)
++        return err;
++    if (val != 0 && val != 1)
++        return EINVAL;
++    __atomic_store_n(&gWifiD3Sleep, val, __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_d3_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiD3SleepSysctl, "I", "X1E S2idle: put WCN7850 PCIe PMCS into D3hot during sleep (0/1)");
++
+ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
+                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
+ {
+@@ -1358,7 +1722,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
+         "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
+         "txq: q=%u/%u peak=%u/%uK enq=%llu deq=%llu full=%llu down=%llu avg_batch=%llu.%llu nd_busy=%llu nd_full=%llu nd_peak=%llu\n"
+         "rx: %s\n"
+-        "rings: %s\n",
++        "rings: %s\n"
++        "pm: sleep=%u ack=%u fault=%u bme_en=%d d3_en=%d susp=%u res=%u flt=%u\n",
+         gWantIrq, attached ? 1u : 0u, gMsiStormFallback ? 1u : 0u, 32u + kWifiMsiSpi, gMsiReadback,
+         static_cast<unsigned long long>(gMsiRouter), static_cast<unsigned long long>(irqTotal), irqBits, irqEmpty,
+         static_cast<unsigned long long>(gMsiSeen),
+@@ -1389,7 +1754,15 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
+         static_cast<unsigned long long>(avgBatchTenths % 10ULL),
+         static_cast<unsigned long long>(txq.netdev_busy), static_cast<unsigned long long>(txq.netdev_qfull),
+         static_cast<unsigned long long>(txq.netdev_peak_packets),
+-        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
++        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)",
++        __atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE),
++        gWifiPmSnap ? gWifiPmSnap->suspends : 0u,
++        gWifiPmSnap ? gWifiPmSnap->resumes : 0u,
++        gWifiPmSnap ? gWifiPmSnap->faults : 0u);
+     if (n <= 0)
+         return;
+     const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
+@@ -1413,6 +1786,9 @@ void bsdServicesStart()
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_supplicant);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_m3_sleep);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_bme_sleep);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_d3_sleep);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_ps);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_power);
+@@ -1476,6 +1852,15 @@ void worker(void *, wait_result_t)
+     uint64_t lastPermille = 0, lastCpuMs = 0, lastStepMs = 0, lastMaxStepUs = 0, lastRounds = 0, lastYields = 0, lastIrqsDelta = 0;
+     uint32_t lastFramesDelta = 0;
+     for (;;) {
++        if (__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE) ||
++            __atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE)) {
++            __atomic_store_n(&gWifiWorkerAck, 1u, __ATOMIC_RELEASE);
++            waitWake(100u);
++            sliceStarted = nowNs();
++            continue;
++        }
++        if (__atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE))
++            __atomic_store_n(&gWifiWorkerAck, 0u, __ATOMIC_RELEASE);
+         const uint64_t stepBegan = nowNs();
+         const int busy = nw_wifi_step();
+         const uint64_t stepNs = nowNs() - stepBegan;
+@@ -1687,6 +2072,11 @@ bool X1EWifi::start(IOService *provider)
+         xlog("setup failed\n");
+         return true;
+     }
++    gWifiPmSnap = static_cast<WifiPmSnap *>(IOMallocZeroData(sizeof(WifiPmSnap)));
++    if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
++        __atomic_store_n(&shared->wifiPreSleepFn, wifiPreSleep, __ATOMIC_RELEASE);
++        __atomic_store_n(&shared->wifiPostWakeFn, wifiPostWake, __ATOMIC_RELEASE);
++    }
+     gPlat.now_ms = pNowMs;
+     gPlat.sleep_ms = pSleepMs;
+     gPlat.poll = pPoll;
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h b/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h
+new file mode 100644
+index 0000000..676125e
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EWifiSleepMask.h: Pure testable state machine for masking PCIe DWC internal-MSI
++// group 0 (0x82C) during system s2idle sleep so level-triggered INTID 173 (SPI 141)
++// does not wake the SoC every ~80 ms, while preserving latched 0x830 status bits.
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_wifi_sleep {
++
++static constexpr uint32_t kDwcMsiEnableOff = 0x828u;
++static constexpr uint32_t kDwcMsiMaskOff   = 0x82Cu;
++static constexpr uint32_t kDwcMsiStatusOff = 0x830u;
++
++struct RegOps {
++    void *ctx;
++    uint32_t (*r32)(void *ctx, uint32_t off);
++    void (*w32)(void *ctx, uint32_t off, uint32_t val);
++    void (*barrier)(void);
++};
++
++struct State {
++    volatile uint32_t sleeping = 0u;
++    volatile uint32_t maskedBySleep = 0u;
++    volatile uint32_t sleepCycles = 0u;
++    volatile uint32_t wakeCycles = 0u;
++    volatile uint32_t drainedBits = 0u;
++    uint32_t savedMask = 0u;
++};
++
++static inline uint32_t enterSleep(State *st, const RegOps *ops, bool msiAttached,
++                                  bool stormFallback, volatile uint32_t *pendingOut)
++{
++    if (!st || !ops || !ops->r32 || !ops->w32)
++        return 0u;
++    __atomic_store_n(&st->sleeping, 1u, __ATOMIC_RELEASE);
++    if (!msiAttached || stormFallback)
++        return 0u;
++    if (!__atomic_load_n(&st->maskedBySleep, __ATOMIC_ACQUIRE)) {
++        st->savedMask = ops->r32(ops->ctx, kDwcMsiMaskOff);
++        __atomic_store_n(&st->maskedBySleep, 1u, __ATOMIC_RELEASE);
++    }
++    ops->w32(ops->ctx, kDwcMsiMaskOff, 0xffffffffu);
++    if (ops->barrier)
++        ops->barrier();
++    const uint32_t stale = ops->r32(ops->ctx, kDwcMsiStatusOff);
++    if (stale) {
++        if (pendingOut)
++            __atomic_fetch_or(pendingOut, stale, __ATOMIC_RELEASE);
++        ops->w32(ops->ctx, kDwcMsiStatusOff, stale);
++        if (ops->barrier)
++            ops->barrier();
++        __atomic_fetch_or(&st->drainedBits, stale, __ATOMIC_RELAXED);
++    }
++    __atomic_add_fetch(&st->sleepCycles, 1u, __ATOMIC_RELAXED);
++    return stale;
++}
++
++static inline uint32_t exitSleep(State *st, const RegOps *ops, bool msiAttached,
++                                 bool stormFallback, volatile uint32_t *pendingOut)
++{
++    if (!st || !ops || !ops->r32 || !ops->w32)
++        return 0u;
++    const bool wasMasked = __atomic_exchange_n(&st->maskedBySleep, 0u, __ATOMIC_ACQ_REL) != 0u;
++    uint32_t latched = 0u;
++    if (wasMasked) {
++        latched = ops->r32(ops->ctx, kDwcMsiStatusOff);
++        if (latched) {
++            if (pendingOut)
++                __atomic_fetch_or(pendingOut, latched, __ATOMIC_RELEASE);
++            ops->w32(ops->ctx, kDwcMsiStatusOff, latched);
++            if (ops->barrier)
++                ops->barrier();
++            __atomic_fetch_or(&st->drainedBits, latched, __ATOMIC_RELAXED);
++        }
++        if (msiAttached && !stormFallback) {
++            ops->w32(ops->ctx, kDwcMsiMaskOff, st->savedMask);
++            if (ops->barrier)
++                ops->barrier();
++        }
++        __atomic_add_fetch(&st->wakeCycles, 1u, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&st->sleeping, 0u, __ATOMIC_RELEASE);
++    return latched;
++}
++
++} // namespace x1e_wifi_sleep

@@ -1,6 +1,6 @@
 # What went back to the original projects
 
-This port exists because others published their work. Fixes that are not specific to the Medion are offered back. All of them were opened as drafts on 29 December 2026: they build on the projects' current code, but were not started on hardware in that form, and the benchmarks that Snapdragon-Hackintosh asks for are missing.
+This port exists because others published their work. Fixes that are not specific to the Medion are offered back. The first ones were opened on 29 December 2026. They build on the projects' current code, but were not started on hardware in that form, and the before/after benchmarks that Snapdragon-Hackintosh asks for are missing, because its code does not boot on this laptop without the port. Whether they are accepted is up to the projects.
 
 | Offered | Where | Patch here | Difference |
 | --- | --- | --- | --- |
@@ -9,7 +9,8 @@ This port exists because others published their work. Fixes that are not specifi
 | OpenGL windows | [Snapdragon-Hackintosh #187](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/187) | 0005 | Off by default |
 | SSD sleep | [Snapdragon-Hackintosh #188](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/188) | part of 0011 | Switched by hand, not by the battery |
 | Wi-Fi power save | [Ath12kWifi #34](https://github.com/UniXNU/Ath12kWifi/pull/34) | ath12kwifi/0001 | |
-| Headphone jack, controllers with one interrupter | [question in issue #189](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/189) | 0006, 0003 | Large, so asked first |
+| Controllers with one interrupter | [Snapdragon-Hackintosh #266](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/266) | part of 0003 | Build switch, off by default. Glue code rewritten |
+| Headphone jack | [Snapdragon-Hackintosh #267](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/267) | 0006 | Build switch, off by default. Separate sound plug-in |
 
 Not offered:
 

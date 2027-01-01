@@ -12,7 +12,7 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Part | State | Notes |
 | --- | --- | --- |
 | Start from the internal SSD, menu with Windows | ✅ | Windows starts by itself after 15 s; the built-in keyboard works in the menu |
-| Screen 2880x1800, 60 Hz, brightness | ✅ | |
+| Screen 2880x1800, 60 Hz, brightness | ✅ | By key or slider. There is no light sensor in this laptop, so no automatic brightness |
 | Graphics acceleration | ✅ | Native Adreno Metal driver. OpenGL windows need patch 0005 |
 | Wi-Fi | ✅ | |
 | Bluetooth | ✅ | Headphones, and Low Energy: transferring an account with Okta Verify to a phone works. Low Energy mice and keyboards are not tested here |
@@ -22,13 +22,13 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Webcam | ✅ | Own fix. The laptop has a hardware switch that hides the camera completely |
 | USB-A (both), USB-C, USB sticks, mouse | ✅ | |
 | Keyboard, touchpad gestures | ✅ | A firm press is a left click, bottom right or two fingers is a right click |
-| Battery level, power saving | ✅ | Empty desktop 5.9 W, YouTube in 1080p 10.2 W (24.7 W without the patches), see [power](docs/power.md) |
+| Battery level, power saving | ✅ | Empty desktop 5.9 W, YouTube in 1080p 8.3 to 10 W depending on the brightness (24.7 W without the patches), see [power](docs/power.md) |
 | Clock | ✅ | Read from the hardware clock |
 | YouTube, Telegram, FarPlay | ✅ | Telegram needs a rebuilt graphics driver |
 | Netflix | ⚠️ | In Vivaldi. Not in Safari (error S7706), and there is no plan to change that |
 | Sleep, closing the lid | ✅ | Closed lid sleeps at about 0.54 W, opening it wakes. Windows needs 0.2 W, see [sleep](docs/sleep.md) |
-| Fingerprint reader | ❌ | No driver |
-| HDMI, external screens, USB4/Thunderbolt, NPU, AirDrop | ❔ | Not tested on this laptop |
+| Fingerprint reader | ✅ | `sudo` and the lock screen by touch, also with a finger stored in Windows. Not Touch ID, see [fingerprint](docs/fingerprint.md) |
+| HDMI, external screens, USB4/Thunderbolt, NPU, AirDrop, network shares (SMB, NFS) | ❔ | Not tested on this laptop |
 | macOS updates, Apple Account | ⛔ | Keep updates off: the kernel only fits this exact build. Signing in is not tested |
 
 ## Where to start
@@ -39,7 +39,7 @@ This repository is the reference for owners of this laptop: what works, how to i
 4. [After the first start](docs/after-install.md): Wi-Fi, sound, Bluetooth, headphones, webcam
 5. [Troubleshooting](docs/troubleshooting.md): symptoms, causes and fixes
 
-For more depth: [Power saving](docs/power.md) · [Sleep](docs/sleep.md) · [What each patch does](docs/patches.md) · [Changing the kernel](docs/development.md) · [What went back to the original projects](docs/upstream.md)
+For more depth: [Power saving](docs/power.md) · [Sleep](docs/sleep.md) · [Fingerprint reader](docs/fingerprint.md) · [What each patch does](docs/patches.md) · [Changing the kernel](docs/development.md) · [What went back to the original projects](docs/upstream.md)
 
 You also need a Mac with Apple silicon for a few hours to make the macOS disk image. No ready-made images or kernels are offered here: they contain Apple's files, and every kernel is built for the disk positions of one particular laptop. **Never start a kernel somebody else built.**
 
@@ -52,6 +52,7 @@ You also need a Mac with Apple silicon for a few hours to make the macOS disk im
 | `scripts/mac/` | The Mac that makes the disk image |
 | `scripts/macos/` | macOS on the Medion: setup and measurements |
 | `scripts/windows/` | Windows on the Medion: start menu, updates, reading the macOS kernel log |
+| `fingerprint/` | Programs for the fingerprint reader, with their tests |
 | `config/` | Boot menu template |
 | `tests/` | Tests of the drivers' logic that run on any Linux machine |
 

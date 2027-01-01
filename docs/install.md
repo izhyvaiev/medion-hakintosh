@@ -114,6 +114,7 @@ Now tell the kernel where it may write. This is the most important setting of al
 ```bash
 bash scripts/build/4-kernel.sh          # tests, build, and a check that your disk values are really in the kernel
 bash scripts/build/6-video.sh           # helper and test clips for video decoding on the chip; needs ffmpeg
+bash scripts/build/7-fingerprint.sh     # optional: fingerprint reader, docs/fingerprint.md
 bash scripts/build/5-stage.sh ~/stage
 ```
 

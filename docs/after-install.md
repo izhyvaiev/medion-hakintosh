@@ -17,6 +17,7 @@ Add these files from the Mac that made the image to `~/medion`: `X1EAudio.driver
 | 4 | `sudo bash ~/medion/sound-bluetooth.sh` | Sound at every start, and Bluetooth |
 | 5 | `sudo bash ~/medion/headphones.sh` | Checks headphones and headset microphone |
 | 6 | `sudo bash ~/medion/video.sh` | Checks the video chip and installs its helper, see below |
+| 7 | `sudo bash /Volumes/MACBOOT/fingerprint/fingerprint.sh` | Optional: touch instead of the password, [fingerprint.md](fingerprint.md) |
 
 Also do this right away:
 

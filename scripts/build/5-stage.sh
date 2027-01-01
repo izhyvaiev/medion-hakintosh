@@ -9,5 +9,6 @@ cp "$SH/build/efi/UniXNU.efi" "$O/EFI/UniXNU/"; cp "$SH/build/efi/DarwinBoot.efi
 for f in kc-x1e.macho kc-x1e.macho.adt kc-x1e.macho.trustcache kc-x1e.macho.gpuaddon; do cp "$D/$f" "$O/EFI/UniXNU/Payloads/"; cp "$N/$f" "$O/EFI/UniXNU/Payloads/test/"; done
 cp "$KIT/config/unixnu.toml" "$O/EFI/UniXNU/"; mkdir "$O/macos"; cp "$KIT"/scripts/macos/*.sh "$O/macos/"
 [ ! -s "$SH/build/video/x1e-vt-encoderd" ] || cp -r "$SH/build/video" "$O/macos/video"      # made by 6-video.sh
+[ ! -s "$SH/build/fingerprint/SHA256SUMS" ] || cp -r "$SH/build/fingerprint" "$O/fingerprint"      # made by 7-fingerprint.sh
 python3 "$SH/tools/check-bootargs-len.py" "$O/EFI/UniXNU/unixnu.toml"
 (cd "$O" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS); du -sh "$O"

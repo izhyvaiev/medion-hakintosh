@@ -15,7 +15,8 @@ Measured on one MEDION 14 S1 Elite with 32 GB, mostly from a live Ubuntu session
 | Keyboard, touchpad | I2C, `048D:8987` and `36B6:C001` |
 | Sound | Four WSA amplifiers, two built-in microphones, WCD9385 for the combined headphone jack (reset GPIO 191) |
 | Webcam | Sunplus `1bcf:28c4` on `usb_2`, a controller with only **one** interrupter |
-| Fingerprint reader | `3274:9003`, no driver outside Windows |
+| Fingerprint reader | `3274:9003`, a Realtek chip that stores and compares fingers itself. See [fingerprint](fingerprint.md) |
+| Light sensor | None; Windows finds none either |
 | Battery | 49 Wh |
 | Ports | One USB-C (also the charger), two USB-A, HDMI, headphone jack. The right USB-A port is behind an internal hub (`05e3:0610` for USB 2, `05e3:0626` for USB 3) together with the fingerprint reader, the left one has its own line |
 

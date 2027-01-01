@@ -17,6 +17,9 @@
 | --- | --- |
 | Everything is slow, fans are loud | You are in a safe entry |
 | Coarse picture, tiny pointer, right and bottom edges are wrong | System Settings > Displays, choose the Retina mode. Otherwise `screen-reset.sh` |
+| The brightness changes by itself, above all after sleep | Patch 0043 is missing. Until you have it: System Settings > Displays, turn automatic brightness off. Test: `brightness.sh` |
+| Bluetooth is dead after sleep | Patch 0041 is missing |
+| The screen lock does not ask for the password right after opening the lid | That is a macOS setting: System Settings > Lock Screen, the default is 5 minutes |
 | Wrong date, websites fail | Clock offset, [boot-menu.md](boot-menu.md) |
 | Wi-Fi finds nothing | `wifi.sh` |
 | Tapping does nothing, pressing works | `tap.sh`, then log out and in |

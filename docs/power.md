@@ -28,8 +28,22 @@ YouTube in Vivaldi, 1080p, not full screen, Bluetooth headphones connected.
 | Without the patches | 24.7 W |
 | Clocks follow the load (0010) | 13.7 W |
 | Everything: decoding on the chip, no copies, video unit off in pauses, SSD and Wi-Fi sleep | **10.2 W** |
+| The same with patches 0024 to 0043, full brightness, 1 January 2027 | **9.7 to 10.0 W** |
 
-The last figure is from 30 December 2026: 60 s to settle, 120 s average, readings between 9.9 and 10.6 W. The video had 25 pictures per second; the chip delivered 3001 of them, none was copied. A video with 60 pictures per second will need more. The three rows are different videos on different days, so read them as a direction and not as an exact comparison. Windows needs about 6 W for the same, by eye, so there is still room.
+The 10.2 W figure is from 30 December 2026: 60 s to settle, 120 s average, readings between 9.9 and 10.6 W. The video had 25 pictures per second; the chip delivered 3001 of them, none was copied. A video with 60 pictures per second will need more. The rows are different videos on different days, so read them as a direction and not as an exact comparison. Windows needs 6.0 W for the same, measured with its own energy meter at full brightness, so there is still room.
+
+**What patches 0024 to 0043 save:** 0.35 to 0.50 W, from four runs on 1 January 2027 that switched between the old and the new settings while the same video played.
+
+| Brightness | New settings | Old settings |
+| --- | ---: | ---: |
+| Full | 9.7 to 10.0 W | 10.2 to 10.4 W |
+| Half | 8.9 W | 9.2 W |
+| Minimum | 8.3 W | 8.7 W |
+
+The saving comes from memory and graphics no longer running at top speed because a video plays (0026), from empty USB ports (0029) and from the AirDrop radio (0032). The video unit's own clock (0027) and keeping light work on one processor cluster (0028) saved nothing, so both are off. Pausing background programs changed nothing measurable either.
+
+> [!TIP]
+> Before you compare two runs, look at `sysctl debug.x1e_brightness`. Ours differed by up to 1 W and we searched for the reason in the kernel, but macOS had changed the brightness (see patch 0043). The first three minutes after a start also need more, up to 13 W.
 
 Afterwards, with everything automatic: 1.2 GB of random data written, caches dropped and read back with pauses in between, identical three times; no lost packets.
 
@@ -52,6 +66,12 @@ Read with `sysctl NAME`, change with `sudo sysctl NAME=VALUE`, until the next st
 | `debug.x1e_wifi_ps` | 0, 1 |
 | `debug.x1e_wifi_aspm`, `debug.x1e_nvme_aspm` | 0 off, 1 L1, 2 L1 with substates |
 | `debug.x1e_nvme_apst` | 0, 1 |
+| `debug.medion_lean` | sum of 1 memory, 2 graphics boost, 4 graphics clock thread; 7 |
+| `debug.medion_usb_rest` | sum of 2 USB-C, 4 USB-A, while nothing is plugged in; 6 |
+| `debug.medion_usb_poll`, `debug.medion_sound_idle` | 1 = fewer wake-ups while nothing happens |
+| `debug.x1e_wifi_awdl_idle_ps` | 1 = AirDrop's radio only on demand |
+| `debug.medion_video`, `debug.medion_core_span` | 0, they saved nothing |
+| `debug.medion_memory`, `debug.x1e_brightness` | show memory speed in milliseconds, brightness in percent |
 | `debug.x1e_vpu_status` | text: `direct=` and `copied=` pictures, state of the video unit |
 | `debug.x1e_wifi_power`, `debug.x1e_nvme_power`, `debug.x1e_idle_stats` | text with the current state |
 

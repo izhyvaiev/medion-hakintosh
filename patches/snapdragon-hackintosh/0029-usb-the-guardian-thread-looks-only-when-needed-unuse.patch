@@ -1,0 +1,415 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] usb: the guardian thread looks only when needed; unused ports
+ may rest
+
+debug.medion_usb_poll (1) ends the look every 5 ms. debug.medion_usb_rest (0): 1 unused camera, 2 USB-C PHY, 4 USB-A PHYs.
+---
+ .../native-display/X1EGopDisplay.cpp          |  18 +-
+ tools/stage1-kc/native-usb/MedionCamRest.h    |  44 +++++
+ tools/stage1-kc/native-usb/MedionUsbAwake.h   | 168 ++++++++++++++++++
+ tools/stage1-kc/native-usb/X1EUsbXhci.cpp     |   9 +-
+ tools/stage1-kc/native-usb/test_cam_rest.cpp  |  22 +++
+ 5 files changed, 252 insertions(+), 9 deletions(-)
+ create mode 100644 tools/stage1-kc/native-usb/MedionCamRest.h
+ create mode 100644 tools/stage1-kc/native-usb/MedionUsbAwake.h
+ create mode 100644 tools/stage1-kc/native-usb/test_cam_rest.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 7f5fb26..b2b9fd9 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -5106,6 +5106,8 @@ static int medionRailsSysctl(struct sysctl_oid *oidp, void *, int bus, struct sy
+ }
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_rail_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, medionRailsSysctl, "I", "after video: 1 = mxc off, 2 = mmcx down to the screen's level too");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_video, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int32_t *>(&x1e_vpu33::gMedionVideo), 0,
++                  sysctl_handle_int, "I", "video unit: 1 supply at the level it needs, 2 clock by load, 4 interrupt instead of polling");
+ static int medionPanelSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ {
+     int val = __atomic_load_n(&gMedionPanelSleep, __ATOMIC_ACQUIRE);
+@@ -5136,8 +5138,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
+         if (shared) {
+             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
+-SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_video, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int32_t *>(&x1e_vpu33::gMedionVideo), 0,
+-                  sysctl_handle_int, "I", "video unit: 1 supply at the level it needs, 2 clock by load, 4 interrupt instead of polling");
++            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&shared->systemSleeping)));   // the USB guardian
+             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))
+                 hidFn();
+             if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
+@@ -5155,8 +5156,8 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_video, CTLTYPE_INT | CTLFLAG_RW | CTL
+ #if X1E_USB4_HANDOFF
+         x1eInvalidateReservedPan();
+ #endif
+-        if (gX1ECpuFreqReady)
+         medionUseCores(x1e_saver::CoreSpan::kAll);
++        if (gX1ECpuFreqReady)
+             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
+         medionRetimerSleep();
+         medionRestEnter();
+@@ -5185,6 +5186,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_video, CTLTYPE_INT | CTLFLAG_RW | CTL
+                 wifiFn();
+             IOLog("[medion-dev] awake, devices still marked resting %#x\n", __atomic_load_n(&shared->sleepQuiesceMask, __ATOMIC_ACQUIRE));
+             __atomic_store_n(&shared->systemSleeping, 0u, __ATOMIC_RELEASE);
++            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&shared->systemSleeping)));
+         }
+         medionRestLeaveLate();
+         medionRetimerWake();
+@@ -5234,10 +5236,10 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
+     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
+     sysctl_register_oid(&sysctl__debug_x1e_saver);
+-    sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
+-    sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
+     sysctl_register_oid(&sysctl__debug_medion_core_span);
+     sysctl_register_oid(&sysctl__debug_medion_core_changes);
++    sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
++    sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
+     sysctl_register_oid(&sysctl__debug_x1e_surface_fence);
+     sysctl_register_oid(&sysctl__debug_x1e_vbl_log);
+@@ -5249,6 +5251,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_brightness);
+     sysctl_register_oid(&sysctl__debug_x1e_vpu_sleep_mode);
+     sysctl_register_oid(&sysctl__debug_medion_rail_release);
++    sysctl_register_oid(&sysctl__debug_medion_video);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_sleep_mode);
+     sysctl_register_oid(&sysctl__debug_medion_panel);
+     sysctl_register_oid(&sysctl__debug_medion_clocks);
+@@ -5284,7 +5287,6 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_sns_probe);
+     sysctl_register_oid(&sysctl__debug_x1e_sns_status);
+     sysctl_register_oid(&sysctl__debug_x1e_als_status);
+-    sysctl_register_oid(&sysctl__debug_medion_video);
+     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+@@ -5795,10 +5797,10 @@ void XnuDisplay::stop(IOService *provider)
+             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
+             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
+             sysctl_unregister_oid(&sysctl__debug_x1e_saver);
+-            sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
+-            sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
+             sysctl_unregister_oid(&sysctl__debug_medion_core_span);
+             sysctl_unregister_oid(&sysctl__debug_medion_core_changes);
++            sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
++            sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
+             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+             if (gX1ELidSysctlRegistered) {
+                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
+diff --git a/tools/stage1-kc/native-usb/MedionCamRest.h b/tools/stage1-kc/native-usb/MedionCamRest.h
+new file mode 100644
+index 0000000..bc32122
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/MedionCamRest.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// When the built-in camera may sleep while the laptop is awake. It is the only device of its controller. After ten quiet seconds
++// its link is suspended; the first doorbell for it is held back until the link is up again (about 30 ms), so no transfer ever
++// meets a sleeping link. Pure logic, the caller holds a lock around every call. See test_cam_rest.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace medionusb {
++struct CamRest {
++    static constexpr uint32_t kSlots = 8u;
++    static constexpr uint64_t kQuietNs = 10000000000ULL;
++    bool asleep = false, wanted = false;
++    uint64_t lastUseNs = 0u;
++    uint32_t held[kSlots] = {};          // one bit per endpoint, by device slot
++
++    // macOS rings a doorbell. True: do not pass it on, release() gives it back later.
++    bool bell(uint64_t nowNs, uint32_t slot, uint32_t value)
++    {
++        lastUseNs = nowNs;
++        if (!asleep) return false;
++        wanted = true;
++        const uint32_t ep = value & 0xffu;
++        if (!slot || slot >= kSlots || !ep || ep > 31u || (value >> 8)) return false;      // a command to the controller, or nothing we know
++        held[slot] |= 1u << ep;
++        return true;
++    }
++    // ready: connected, enabled, link up. True: the caller suspends the link now.
++    bool trySleep(uint64_t nowNs, bool ready)
++    {
++        if (!lastUseNs || !ready) { if (!asleep) lastUseNs = nowNs; return false; }
++        if (asleep || nowNs < lastUseNs || nowNs - lastUseNs < kQuietNs) return false;
++        asleep = true;
++        wanted = false;
++        return true;
++    }
++    // The link is up again: from here on doorbells pass. The caller rings what comes back in out[].
++    void release(uint64_t nowNs, uint32_t out[kSlots])
++    {
++        for (uint32_t s = 0; s < kSlots; s++) { out[s] = held[s]; held[s] = 0u; }
++        asleep = wanted = false;
++        lastUseNs = nowNs;
++    }
++};
++}
+diff --git a/tools/stage1-kc/native-usb/MedionUsbAwake.h b/tools/stage1-kc/native-usb/MedionUsbAwake.h
+new file mode 100644
+index 0000000..f8d0076
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/MedionUsbAwake.h
+@@ -0,0 +1,168 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// USB while the laptop is awake. Included by X1EUsbXhci.cpp after MedionUsbRest.h, same anonymous namespace.
++//
++//   debug.medion_usb_poll  1  the guardian thread looks every 5 ms only when something can have put a port to sleep: for a second
++//                             after a command to a controller, for ten after start and wake, and during the way to sleep. Else
++//                             every 250 ms. macOS suspends a root port right after it gave a device its address, which is such a
++//                             command; its port writes themselves do not come through regWrite32. 0 = every 5 ms, as before.
++//   debug.medion_usb_rest  0  while nothing happens: 1 the unused camera sleeps, 2 the empty USB-C port lets its SuperSpeed PHY
++//                             suspend, 4 the same for the two SuperSpeed links of the hub's controller (Linux has both on).
++#pragma once
++#include "MedionCamRest.h"
++
++namespace medionusb {
++static volatile uint32_t gPoll = 1u, gRest = 0u, gLooks = 0u, gCamRests = 0u;
++static volatile uint64_t gFastUntil = 0u;
++static uint32_t gDoorbells[kCount];                  // offset, 0 = unknown
++static IOSimpleLock *gCamLock = nullptr;
++static CamRest gCamRest;
++static uint32_t gPipeSet = 0u;                       // guardian thread only
++
++static uint64_t nowNs() { uint64_t ns = 0u; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
++// The display driver wakes this when it sets systemSleeping, so the look for disks is never late.
++static event_t guardianEvent()
++{
++    auto *s = x1ePlatformShared();
++    return s ? reinterpret_cast<event_t>(const_cast<uint32_t *>(&s->systemSleeping)) : reinterpret_cast<event_t>(&gPipeSet);
++}
++static void lookFast(uint32_t ms)
++{
++    uint64_t d = 0u;
++    nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000ULL, &d);
++    const uint64_t until = mach_absolute_time() + d;
++    if (until > __atomic_load_n(&gFastUntil, __ATOMIC_ACQUIRE)) __atomic_store_n(&gFastUntil, until, __ATOMIC_RELEASE);
++    thread_wakeup(guardianEvent());
++}
++
++static void awakeStart()
++{
++    gCamLock = IOSimpleLockAlloc();
++    for (uint32_t i = 0; i < kCount; i++) if (powered(i)) gDoorbells[i] = mmioRead32(gSlot[i].regs, 0x14u) & ~3u;
++    lookFast(30000u);
++}
++
++// X1EUsbXhci::regWrite32, before the write goes out. True: do not write, the guardian does it once the camera is awake.
++static bool beforeDoorbell(const void *self, uint64_t address, uint32_t value)
++{
++    for (uint32_t i = 0; i < kCount; i++) {
++        const Slot &s = gSlot[i];
++        if (s.owner != self) continue;
++        if (!s.window || !gDoorbells[i]) return false;
++        if (address == s.window + 0x20u) { lookFast(10000u); return false; }                // start, stop or reset
++        const uint64_t first = s.window + gDoorbells[i];
++        if (address < first || address >= first + 65u * 4u) return false;
++        const uint32_t slot = static_cast<uint32_t>(address - first) / 4u;
++        bool hold = false, wake = slot == 0u;
++        if (i == 0u && gCamLock) {
++            const uint64_t now = nowNs();
++            IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCamLock);
++            hold = gCamRest.bell(now, slot, value);
++            wake = wake || gCamRest.wanted;
++            IOSimpleLockUnlockEnableInterrupt(gCamLock, is);
++        }
++        if (wake) lookFast(1000u);
++        return hold;
++    }
++    return false;
++}
++
++static void camWake(volatile uint32_t *r, bool running)
++{
++    if (running) {
++        mmioWrite32(r, kDwc3Gusb2PhyCfg, mmioRead32(r, kDwc3Gusb2PhyCfg) & ~kSusphy2);
++        IODelay(200u);
++        const uint32_t v = mmioRead32(r, portOff(0u));
++        if ((v & 3u) == 3u && ((v >> 5) & 0xfu) == 3u) {
++            mmioWrite32(r, portOff(0u), (v & kPortKeep) | kPortLws | (15u << 5));
++            IOSleep(20);
++            mmioWrite32(r, portOff(0u), (mmioRead32(r, portOff(0u)) & kPortKeep) | kPortLws);
++            uint32_t ms = 0u;
++            while (ms < 20u && ((mmioRead32(r, portOff(0u)) >> 5) & 0xfu) != 0u) { IOSleep(1); ms++; }
++            if (ms >= 20u) IOLog("[medion-usb] camera: link not up after 20 ms, port %#x\n", mmioRead32(r, portOff(0u)));
++            IOSleep(10);                                                                    // a device may take 10 ms after a resume
++        }
++    }
++    uint32_t held[CamRest::kSlots];
++    const uint64_t now = nowNs();
++    IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCamLock);
++    gCamRest.release(now, held);
++    if (running)
++        for (uint32_t s = 1u; s < CamRest::kSlots; s++)
++            for (uint32_t ep = 1u; ep < 32u; ep++)
++                if (held[s] & (1u << ep)) mmioWrite32(r, gDoorbells[0] + s * 4u, ep);
++    IOSimpleLockUnlockEnableInterrupt(gCamLock, is);
++}
++
++// Guardian thread, before it looks at the ports. True: the camera's port sleeps because we want it to.
++static bool camRound()
++{
++    if (!gCamLock || !gDoorbells[0] || gSlot[0].ports != 1u) return false;
++    if (!gCamRest.asleep && !(want(gRest) & 1u)) { gCamRest.lastUseNs = 0u; return false; }  // only this thread puts it to sleep
++    if (!powered(0u)) return gCamRest.asleep;
++    volatile uint32_t *r = gSlot[0].regs;
++    const bool running = mmioRead32(r, 0x20u) & 1u;
++    if (gCamRest.asleep) {
++        if (running && (want(gRest) & 1u) && !gCamRest.wanted && !sleeping()) return true;
++        camWake(r, running);
++        return false;
++    }
++    const uint32_t v = mmioRead32(r, portOff(0u));
++    const bool ready = running && !sleeping() && !resting(0u) && (v & 3u) == 3u && ((v >> 5) & 0xfu) == 0u;
++    const uint64_t now = nowNs();
++    IOInterruptState is = IOSimpleLockLockDisableInterrupt(gCamLock);
++    const bool go = gCamRest.trySleep(now, ready);
++    if (go) mmioWrite32(r, portOff(0u), (v & kPortKeep) | kPortLws | (3u << 5));
++    IOSimpleLockUnlockEnableInterrupt(gCamLock, is);
++    if (!go) return false;
++    for (uint32_t us = 0u; us < kU3WaitUs && ((mmioRead32(r, portOff(0u)) >> 5) & 0xfu) != 3u; us += kU3StepUs) IODelay(kU3StepUs);
++    if (((mmioRead32(r, portOff(0u)) >> 5) & 0xfu) != 3u) {
++        IOLog("[medion-usb] camera does not go to sleep, port %#x\n", mmioRead32(r, portOff(0u)));
++        __atomic_and_fetch(&gRest, ~1u, __ATOMIC_ACQ_REL);                                  // no second try
++        camWake(r, true);
++        return false;
++    }
++    mmioWrite32(r, kDwc3Gusb2PhyCfg, mmioRead32(r, kDwc3Gusb2PhyCfg) | kSusphy2);
++    __atomic_add_fetch(&gCamRests, 1u, __ATOMIC_RELAXED);
++    return true;
++}
++
++static void pipeRound()
++{
++    const uint32_t wanted = want(gRest) & 6u;
++    if (!(wanted | gPipeSet) || sleeping()) return;
++    for (uint32_t i = 1u; i < kCount; i++) {
++        const uint32_t bit = 1u << i;
++        if (!((wanted | gPipeSet) & bit) || resting(i) || gSlot[i].saved || !powered(i) || !(mmioRead32(gSlot[i].regs, 0x20u) & 1u)) continue;
++        for (uint32_t n = 0u; n < kInfo[i].usb3; n++) {
++            const uint32_t off = kDwc3Gusb3PipeCtl + n * 4u, v = mmioRead32(gSlot[i].regs, off), to = (wanted & bit) ? v | kSusphy3 : v & ~kSusphy3;
++            if (to != v) mmioWrite32(gSlot[i].regs, off, to);
++        }
++        gPipeSet = (gPipeSet & ~bit) | (wanted & bit);
++    }
++}
++
++// Guardian thread, at the end of a round.
++static void nap()
++{
++    __atomic_add_fetch(&gLooks, 1u, __ATOMIC_RELAXED);
++    if (!want(gPoll) || sleeping() || want(gResting) || gLateLog || mach_absolute_time() < __atomic_load_n(&gFastUntil, __ATOMIC_ACQUIRE)) {
++        IOSleep(5);
++        return;
++    }
++    assert_wait_timeout(guardianEvent(), THREAD_UNINT, 250, NSEC_PER_MSEC);
++    if (sleeping() || mach_absolute_time() < __atomic_load_n(&gFastUntil, __ATOMIC_ACQUIRE)) clear_wait(current_thread(), THREAD_AWAKENED);
++    thread_block(THREAD_CONTINUE_NULL);
++}
++
++MEDION_USB_SWITCH(medion_usb_poll, gPoll, 1, "USB guardian looks only after something happened (0 = every 5 ms)");
++MEDION_USB_SWITCH(medion_usb_rest, gRest, 7, "USB at rest while awake: 1 unused camera 2 USB-C PHY 4 USB-A PHYs");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_usb_looks, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, const_cast<uint32_t *>(&gLooks), 0, sysctl_handle_int, "IU", "rounds of the USB guardian");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_usb_cam_rests, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, const_cast<uint32_t *>(&gCamRests), 0, sysctl_handle_int, "IU", "times the camera went to sleep while awake");
++static void awakeSwitches()
++{
++    sysctl_register_oid(&sysctl__debug_medion_usb_poll);
++    sysctl_register_oid(&sysctl__debug_medion_usb_rest);
++    sysctl_register_oid(&sysctl__debug_medion_usb_looks);
++    sysctl_register_oid(&sysctl__debug_medion_usb_cam_rests);
++}
++} // namespace medionusb
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index 86215bb..fa9ba38 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -322,6 +322,7 @@ static uint64_t gXhciReads64 = 0;
+ static uint64_t gXhciWrites64 = 0;
+ static uint32_t gPortScWrLogCount = 0;
+ #include "MedionUsbRest.h"
++#include "MedionUsbAwake.h"
+ static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
+ static uint32_t gSmmuBank = ~0u;
+ static uint32_t gSmmuPages = 0;
+@@ -361,6 +362,8 @@ static void usbU3GuardianThread(void *, wait_result_t)
+ 
+     for (;;) {
+         medionusb::tick();
++        medionusb::pipeRound();
++        const bool camRests = medionusb::camRound();
+         for (uint32_t i = 0; i < 3u; i++) {
+             volatile uint32_t *base = bases[i];
+             if (!base || capLens[i] < 0x20u) continue;
+@@ -374,6 +377,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
+             for (uint32_t p = 0; p < maxPortsArr[i]; p++) {
+                 uint32_t pOff = capLens[i] + 0x400u + p * 0x10u;
+                 uint32_t psc = mmioRead32(base, pOff);
++                if (i == 0u && camRests) continue;
+                 if (medionusb::resting(i)) continue; // put to sleep by us, stays so until the controller runs again
+                 uint32_t pls = (psc >> 5) & 0xfu;
+                 uint32_t spd = (psc >> 10) & 0xfu;
+@@ -413,7 +417,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
+                 }
+             }
+         }
+-        IOSleep(5);
++        medionusb::nap();
+     }
+ }
+ 
+@@ -1656,6 +1660,7 @@ public:
+             }
+         }
+         medionusb::beforeCommand(this, base + offset, value);
++        if (medionusb::beforeDoorbell(this, base + offset, value)) return;
+         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
+         r[offset / 4u] = value;
+         __asm__ volatile("dsb sy" ::: "memory");
+@@ -2164,6 +2169,7 @@ bool X1EUsbManager::start(IOService *provider)
+ 
+     // Start permanent U3-resume guardian for all 3 DWC3 controllers before AppleUSBXHCI attaches
+     if (enableHost && validCount > 0) {
++        medionusb::awakeStart();
+         thread_t wth = THREAD_NULL;
+         if (kernel_thread_start(usbU3GuardianThread, nullptr, &wth) == KERN_SUCCESS)
+             thread_deallocate(wth);
+@@ -2196,6 +2202,7 @@ bool X1EUsbManager::start(IOService *provider)
+ #endif
+ #endif
+     medionusb::registerSwitches();
++    medionusb::awakeSwitches();
+     setProperty("IOPlatformSleepAction", 1000ULL, 32);
+     setProperty("IOPlatformWakeAction", 1000ULL, 32);
+     if (published > 0) {
+diff --git a/tools/stage1-kc/native-usb/test_cam_rest.cpp b/tools/stage1-kc/native-usb/test_cam_rest.cpp
+new file mode 100644
+index 0000000..0aaeec1
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/test_cam_rest.cpp
+@@ -0,0 +1,22 @@
++#include "MedionCamRest.h"
++#include <cstdio>
++#include <cstdlib>
++using medionusb::CamRest;
++static int bad = 0;
++#define CK(c) do { if (!(c)) { bad++; printf("WRONG line %d: %s\n", __LINE__, #c); } } while (0)
++int main() {
++    const uint64_t s = 1000000000ULL; uint32_t out[CamRest::kSlots];
++    CamRest c; CK(!c.trySleep(5 * s, true)); CK(!c.trySleep(14 * s, true)); CK(c.trySleep(15 * s, true) && c.asleep); CK(!c.trySleep(16 * s, true));
++    CK(!c.bell(17 * s, 0, 0) && c.wanted); CK(c.bell(17 * s, 1, 1)); CK(c.bell(17 * s, 1, 3)); CK(c.bell(17 * s, 1, 1)); CK(!c.bell(17 * s, 9, 1));
++    c.release(18 * s, out); CK(out[1] == 0xau && !out[0] && !out[2] && !c.asleep && !c.wanted);
++    CK(!c.bell(19 * s, 1, 1)); CK(!c.trySleep(28 * s, true)); CK(!c.trySleep(29 * s, false)); CK(!c.trySleep(38 * s, true)); CK(c.trySleep(39 * s, true));
++    // random order: every doorbell reaches the hardware exactly as rung or later, and never while the link sleeps
++    srand(1); CamRest r; uint64_t now = s; bool link = true; uint32_t owed[8] = {};
++    for (int i = 0; i < 400000; i++) {
++        now += uint64_t(rand() % 3000) * 1000000ULL;
++        if (rand() % 4 == 0) { const uint32_t sl = 1 + rand() % 3, ep = 1 + rand() % 31; if (r.bell(now, sl, ep)) owed[sl] |= 1u << ep; else CK(link); }
++        if (r.trySleep(now, link && rand() % 50)) link = false;
++        if (r.asleep && r.wanted && rand() % 2) { link = true; r.release(now, out); for (int k = 0; k < 8; k++) { CK(out[k] == owed[k]); owed[k] = 0; } }
++    }
++    printf(bad ? "%d WRONG\n" : "camera rest: all ok\n", bad); return bad != 0;
++}

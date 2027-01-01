@@ -1,0 +1,43 @@
+wifi: take the AirDrop data interface down before the radio is needed
+
+Reduced from Snapdragon-Hackintosh pull request 118 by Tinnci. Its second half (ath12k_mac_op_stop) is not included. No switch.
+---
+
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -1571,6 +1571,27 @@
+   }
+ }
+ 
++/* The data path has an interface of its own in the firmware. It must go before the radio is stopped for a join, a leave or power off:
++ * afterwards its answers are not recognised any more and this thread waits 13 s for them. */
++static void awdl_hw_teardown_hwdp(struct nw_awdl_runtime *rt) {
++  if (!rt->hwdp_active) return;
++  const struct nw_awdl_hw_dp_ops *dp_ops = READ_ONCE(g_awdl_dp_ops);
++  void *dp_ctx = READ_ONCE(g_awdl_dp_ctx);
++  if (dp_ops && dp_ops->teardown) dp_ops->teardown(dp_ctx);
++  lx_shared_spin_lock(&g_awdl_lock);
++  rt->proto.hwdp_5g_lock = false;
++  if (rt->hwdp_vht80) nw_awdl_proto_set_vht80(&rt->proto, false, false);
++  rt->hwdp_vht80 = false;
++  lx_shared_spin_unlock(&g_awdl_lock);
++  rt->hwdp_active = false;
++  rt->hwdp_freq_mhz = 0u;
++  rt->hwdp_bw_mhz = 0u;
++  memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
++  __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
++  __atomic_store_n(&g_awdl_dp_stats.peers, 0u, __ATOMIC_RELAXED);
++  rt->rx_filter_mode = -1;
++}
++
+ void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) {
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+   if (!rt) return;
+@@ -1583,6 +1604,7 @@
+     rt->tx_kick = false;
+     lx_shared_spin_unlock(&g_awdl_lock);
+   }
++  awdl_hw_teardown_hwdp(rt);
+   awdl_hw_teardown_p2p_device(rt);
+   awdl_notify_bt_coex(0);
+ }

@@ -22,4 +22,6 @@ Not offered:
 - **Sleep (0018 to 0021, 0023, kernel/0003 and 0005):** mostly the work of others for the Yoga and the Acer. New here are the USB part, the empty USB-C port and the Medion wiring. Not offered yet.
 - **Best fit (macos-droidvm):** only helps this set of drivers.
 
+Patches 0025, 0026, 0030 to 0032 and 0034 to 0040, kernel/0006, 0007, 0009 and ath12kwifi/0004 to 0007 came **from** these projects and are only adapted here. Our own fixes for the SSD (0024), Bluetooth after sleep (0041) and the light sensor (0043) are not offered yet.
+
 When you update to a newer version of these projects, check this list first: a patch that was accepted there must not be applied twice.

@@ -1,0 +1,743 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] display: upstream fixes 137, 138 and 145
+
+sqlsec/Snapdragon-Hackintosh 784ec2e, 8fce962, 0516b02, f4b9f9a. x1e-gpu-raw=0 turns the cross-ring tracking off.
+---
+ .../native-display/X1EGopDisplay.cpp          |  74 +++++---
+ tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp    |  58 +++---
+ tools/stage1-kc/native-gpu/X1EAdrenoCp.h      |   1 +
+ .../stage1-kc/native-gpu/X1EAdrenoService.cpp |  13 +-
+ tools/stage1-kc/native-gpu/X1ERingDeps.h      |   6 +-
+ tools/stage1-kc/native-gpu/X1ESurfaceFence.h  |  50 ++++++
+ .../native-gpu/test_gpu_ring_deps.cpp         |   3 +
+ .../native-gpu/test_scanout_fences.cpp        |  88 +++++++++-
+ .../probes/cross_ring_reads.mm                | 165 ++++++++++++++++++
+ 9 files changed, 410 insertions(+), 48 deletions(-)
+ create mode 100644 tools/stage4-native-metal/probes/cross_ring_reads.mm
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index b2b9fd9..9ab8938 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -898,7 +898,12 @@ private:
+     bool fLatchPending = false, fLatchCompleting = false;
+     uint64_t fGpuLateWork = 0;          // R2: main frames whose flip waited on GPU work submitted after swap_submit
+     uint64_t fGpuFrameSkips = 0;
++    uint64_t fGpuSlowFrames = 0;        // main frames held for longer than one wait slice
++    uint64_t fGpuGaveUp = 0;            // main frames completed without a flip: the GPU did not finish within the limit
++    uint32_t fGpuSlowMaxUs = 0;
+     uint32_t fLatchTicks = 0;
++    uint32_t fLatchHandledTicks = 0;    // VBLs since the copy thread handled the held swap
++    uint64_t fLatchArmed = 0;           // mach time the held swap was handed to the copy thread
+     uint64_t fLatchDone = 0, fLatchHist[4] = {}, fLatchTimeouts = 0, fLatchNoFlip = 0, fLatchMaxTicks = 0;
+     uint64_t fCopiesSkipped;
+     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
+@@ -7676,6 +7681,8 @@ void XnuDisplay::program_hardware_gated()
+                 fRefreshLeft = kRefreshTicks;
+                 fLatchPending = true;
+                 fLatchTicks = 0;
++                fLatchHandledTicks = 0;
++                fLatchArmed = mach_absolute_time();
+                 return;
+             }
+         }
+@@ -7819,23 +7826,39 @@ void XnuDisplay::copyLoop()
+                 }
+             }
+             const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
+-            const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) :
+-                                    (seq && rate > 60 ? 6000000000ULL / rate : 100000000ULL);
+-            const bool waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
+-                [requestedAt]() {
+-                    uint64_t elapsed = 0;
+-                    absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
+-                    return elapsed;
+-                },
+-                [&](uint64_t target, uint64_t remaining) {
+-                    const uint32_t before = frameGpuWaitUs;
+-                    const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
+-                    if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
+-                        ++fGpuLateWork;
+-                        frameLateWork = true;
+-                    }
+-                    return ok;
++            const auto elapsedNs = [requestedAt]() {
++                uint64_t elapsed = 0;
++                absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
++                return elapsed;
++            };
++            const auto waitFence = [&](uint64_t target, uint64_t remaining) {
++                const uint32_t before = frameGpuWaitUs;
++                const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
++                if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
++                    ++fGpuLateWork;
++                    frameLateWork = true;
++                }
++                return ok;
++            };
++            bool waitedOk = false;
++            if (queried && !seq) {
++                const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) : 100000000ULL;
++                waitedOk = x1e_gpu::waitForScanout(sf, work, budget, elapsedNs, waitFence);
++            } else if (queried) {
++                const x1e_gpu::SwapWait outcome = x1e_gpu::waitForSwap(sf, work, elapsedNs, waitFence, [&]() {
++                    return !__atomic_load_n(&fCopyStop, __ATOMIC_ACQUIRE) &&
++                           __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
+                 });
++                waitedOk = outcome == x1e_gpu::SwapWait::Ready;
++                const uint64_t heldNs = elapsedNs();
++                if (heldNs > x1e_gpu::kSwapWaitSliceNs) {
++                    fGpuSlowFrames++;
++                    if (heldNs / 1000ULL > fGpuSlowMaxUs)
++                        fGpuSlowMaxUs = static_cast<uint32_t>(heldNs / 1000ULL);
++                }
++                if (outcome == x1e_gpu::SwapWait::GaveUp && ++fGpuGaveUp <= 20u)
++                    IOLog("XnuDisplay: frame not drawn after %llu us, completed without a flip\n", heldNs / 1000ULL);
++            }
+             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
+             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
+                 fGpuFrameSkips++;
+@@ -8243,10 +8266,12 @@ void XnuDisplay::publishDpuDiagProperties_gated()
+     setProperty("X1EDpuHwCursorUpdates", fDpuHwCursorUpdates, 64);
+     publishCursorDiag();
+     {
+-        char lb[192];
+-        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu",
++        char lb[320];
++        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu "
++                 "slow=%llu slowmax=%u gaveup=%llu",
+                  gX1EPresentLatch, fLatchDone, fLatchHist[1], fLatchHist[2], fLatchHist[3],
+-                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork);
++                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork,
++                 fGpuSlowFrames, fGpuSlowMaxUs, fGpuGaveUp);
+         setProperty("X1EPresentLatch", lb);
+         snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu",
+                  gX1ESwapWaitRelease, fWaitCalls, fWaitNonBlock, fWaitBusy, fWaitReleased,
+@@ -9493,10 +9518,10 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
+ // release the previous swap's surfaces to WindowServer without it drawing into the buffer the DPU still scans out.
+ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
+ {
+-    static constexpr uint32_t kLatchTimeoutTicks = 8;   // GPU hang / lost request: never stall WindowServer for more than ~130 ms
+     fLatchTicks++;
+     bool ready = false;
+     if (__atomic_load_n(&fFlipDoneSeq, __ATOMIC_ACQUIRE) == fLatchSeq) {
++        fLatchHandledTicks++;
+         if (!__atomic_load_n(&fFlipDoneHw, __ATOMIC_RELAXED)) {
+             fLatchNoFlip++;
+             ready = true;
+@@ -9508,10 +9533,13 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
+                 adrenoScanMark(0, 2u);   // F0-1: the previous buffer is off screen now
+         }
+     }
+-    if (!ready && fLatchTicks < kLatchTimeoutTicks)
+-        return;
+-    if (!ready)
++    if (!ready) {
++        uint64_t heldNs = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time() - fLatchArmed, &heldNs);
++        if (!x1e_gpu::presentLatchExpired(fLatchHandledTicks, heldNs))
++            return;
+         fLatchTimeouts++;
++    }
+     fLatchDone++;
+     fLatchHist[fLatchTicks < 4 ? fLatchTicks : 3]++;
+     if (fLatchTicks > fLatchMaxTicks)
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+index 621c538..577c896 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+@@ -262,10 +262,12 @@ struct GpuBuf {
+     }
+ };
+ 
+-// Experimental cross-ring dependency waits can time out under load,
+-// rejecting otherwise valid submissions. Require x1e-gpu-raw=1 to opt in.
+-// Explicit submit fences and scanout synchronization remain independent.
+-static bool gRawEnabled = false;
++// WindowServer owns ring 0 and can preempt a client between two of its
++// submissions, so a read of an imported page must wait for the other ring's
++// pending write or it composites a recycled surface. The wait is bounded: when
++// it runs out, the submission proceeds and is counted, never rejected.
++// x1e-gpu-raw=0 turns the tracking off.
++static bool gRawEnabled = true;
+ static uint64_t gRawBatches = 0, gRawWaits[2]{}, gRawUs = 0, gRawErrors = 0, gRawIncomplete = 0;
+ static uint64_t gR1Lease = 0;
+ static X1ER1Stats gR1Stats{};
+@@ -1971,7 +1973,7 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
+                         volatile uint32_t *gmuCoreVa)
+ {
+     uint32_t rawArg = 0u;
+-    gRawEnabled = PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) && rawArg == 1u;
++    gRawEnabled = !PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) || rawArg != 0u;
+     uint32_t preemptArg = 0u;
+     PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
+     if (preemptArg > 3u)
+@@ -2414,6 +2416,7 @@ void x1eGpuGetRawStats(X1ERawStats *out)
+     out->diag.extensions = load(&gRawDiag.extensions);
+     out->diag.extendedSuccess = load(&gRawDiag.extendedSuccess);
+     out->diag.waitPeakUs = load(&gRawDiag.waitPeakUs);
++    out->diag.proceeded = load(&gRawDiag.proceeded);
+ }
+ 
+ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t knownRing, uint64_t rawLimit);
+@@ -2430,6 +2433,12 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
+     uint64_t previousRawTarget = 0;
+     uint64_t fallbackEndUs = 0, fallbackLimit = 0;
+     bool chased = false;
++    bool stopWaiting = false; // Dependency wait given up: submit as if untracked.
++    auto giveUp = [&](uint64_t &reason) {
++        rawCount(reason);
++        rawCount(gRawDiag.proceeded);
++        stopWaiting = true;
++    };
+     if (!gCp.ready || !iovas || !dwords || !count || !outFence)
+         return kIOReturnBadArgument;
+ 
+@@ -2485,16 +2494,13 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
+             const uint32_t other = r ^ 1u;
+             batch->ledger->retire(0, gCp.memptrs[0].cpu[1], reap);
+             batch->ledger->retire(1, gCp.memptrs[1].cpu[1], reap);
++            if (stopWaiting) break;
+             uint64_t target = 0;
+-            if (!batch->ledger->room(r,*batch)) {
+-                IOLockUnlock(gCp.lock);
+-                return rawReject(gRawDiag.ledgerFull,kIOReturnNoResources);
+-            }
+             bool conservative = false;
+             if (!batch->ledger->dependency(r,*batch,target,&conservative) ||
+                 (conservative && (!target || target > gCp.seqno))) {
+-                IOLockUnlock(gCp.lock);
+-                return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
++                giveUp(gRawDiag.compareLimit);
++                break;
+             }
+             if (!target) break;
+             // Sample scheduler state while locked. Progress is observed on
+@@ -2525,10 +2531,19 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
+             }
+             const uint64_t endUs = conservative && fallbackEndUs < rawDeadlineUs ?
+                                    fallbackEndUs : rawDeadlineUs;
+-            if (start >= endUs)
+-                return rawReject(gRawDiag.chaseBudget,kIOReturnTimeout);
+-            if (spin >= 2000u)
+-                return rawReject(gRawDiag.spinLimit,kIOReturnTimeout);
++            if (start >= endUs || spin >= 2000u) {
++                giveUp(start >= endUs ? gRawDiag.chaseBudget : gRawDiag.spinLimit);
++                IOLockLock(gCp.lock);
++                if (!gCp.ready || __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
++                    __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
++                    __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) ||
++                    __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != epoch ||
++                    usePreempt != (gCp.preemptReady && !gCp.preempt.dead)) {
++                    IOLockUnlock(gCp.lock);
++                    return rawReject(gRawDiag.stateChanged,kIOReturnNotReady);
++                }
++                continue;
++            }
+             uint64_t windowStart = start;
+             for (unsigned attempt = 0; ; ++attempt) {
+                 const uint64_t end = endUs + windowUs * attempt;
+@@ -2570,8 +2585,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
+                     uint64_t latest = 0;
+                     bool uncertain = false;
+                     if (!batch->ledger->dependency(r,*batch,latest,&uncertain)) {
+-                        IOLockUnlock(gCp.lock);
+-                        return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
++                        giveUp(gRawDiag.compareLimit);
++                        break;
+                     }
+                     if (!uncertain && latest == target) {
+                         windowStart = nowUs();
+@@ -2584,14 +2599,14 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
+                         }
+                     }
+                 }
+-                IOLockUnlock(gCp.lock);
+                 if (chased) rawCount(gRawDiag.timeoutChased);
+                 if (wasLoaded) rawCount(gRawDiag.timeoutLoaded);
+                 if (wasArmed) rawCount(gRawDiag.timeoutArmed);
+                 if (progress) rawCount(gRawDiag.timeoutProgress);
+-                return rawReject(gRawDiag.waitTimeout,kIOReturnTimeout);
++                giveUp(gRawDiag.waitTimeout);
++                break; // Lock held, state checked above.
+             }
+-            // A writer could have submitted while unlocked. Recheck room,
++            // A writer could have submitted while unlocked. Recheck ring space,
+             // ring selection and the live dependency set before emitting PM4.
+             continue;
+         }
+@@ -2721,7 +2736,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
+             IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
+         }
+     }
+-    if (batch) batch->ledger->record(r,*batch,fence);
++    if (batch && !batch->ledger->record(r,*batch,fence))
++        rawCount(gRawDiag.ledgerFull);
+     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
+     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
+     if (usePreempt) {
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
+index 2682a69..8825e97 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
+@@ -61,6 +61,7 @@ struct X1ERawDiag {
+     uint64_t extensions;
+     uint64_t extendedSuccess;
+     uint64_t waitPeakUs;
++    uint64_t proceeded;
+ };
+ struct X1ERawStats {
+     uint64_t batches, fromR0, fromR1, us, errors, incomplete;
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index ef0b242..0e4d1f4 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -58,6 +58,8 @@ static uint64_t gPerfImports    = 0;
+ static uint64_t gPerfAllocs     = 0;
+ static uint64_t gPerfManifestSubmits = 0;
+ static uint64_t gPerfManifestFlexSubmits = 0;
++static uint64_t gPerfManifestTooMany = 0;      // submissions whose access list was cut short
++static uint64_t gPerfManifestUnresolved = 0;   // submissions with an import the plugin could not resolve
+ static uint64_t gPerfStatusPageMaps  = 0;
+ // Activity Monitor / IOAccelerator PerformanceStatistics counters
+ static uint64_t gLiveAllocBytes = 0;
+@@ -1459,7 +1461,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
+                 static_cast<size_t>(hdr->buffer_count) * sizeof(NativeAdrenoAbiSubmitBuffer));
+             accessCount = hdr->access_count;
+             manifestFlags = hdr->manifest_flags;
+-            writesComplete = true;
++            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
+             bufferCount   = hdr->buffer_count;
+             queue         = hdr->queue;
+             waitFence     = hdr->wait_fence;
+@@ -1476,7 +1478,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
+             accesses = m->accesses;
+             accessCount = m->access_count;
+             manifestFlags = m->manifest_flags;
+-            writesComplete = true;
++            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
+             submitBufs    = m->base.buffers;
+             bufferCount   = m->base.buffer_count;
+             queue         = m->base.queue;
+@@ -1494,6 +1496,10 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
+             waitFence     = in->wait_fence;
+             waitTimeoutNs = in->wait_timeout_ns;
+         }
++        if (manifestFlags & x1e_gpu::kManifestTooMany)
++            __atomic_fetch_add(&gPerfManifestTooMany, 1ULL, __ATOMIC_RELAXED);
++        if (manifestFlags & x1e_gpu::kManifestUnresolved)
++            __atomic_fetch_add(&gPerfManifestUnresolved, 1ULL, __ATOMIC_RELAXED);
+         auto *out = static_cast<NativeAdrenoAbiSubmitReply *>(args->structureOutput);
+         if (!bufferCount || bufferCount > NativeAdrenoAbiMaxBuffers)
+             return kIOReturnBadArgument;
+@@ -2354,6 +2360,7 @@ void x1eAdrenoServiceRefreshTelemetry()
+     svc->setProperty("X1EGpuRawExtensions", raw.diag.extensions, 64);
+     svc->setProperty("X1EGpuRawExtendedSuccess", raw.diag.extendedSuccess, 64);
+     svc->setProperty("X1EGpuRawWaitPeakUs", raw.diag.waitPeakUs, 64);
++    svc->setProperty("X1EGpuRawProceeded", raw.diag.proceeded, 64);
+     svc->setProperty("X1EGpuRawPartialOrLegacy", raw.incomplete, 64);
+     svc->setProperty("X1EGpuRawReserve", __atomic_load_n(&gRawReserve,__ATOMIC_RELAXED), 64);
+     svc->setProperty("X1EGpuRawAllocErrors", __atomic_load_n(&gRawAllocErrors,__ATOMIC_RELAXED), 64);
+@@ -2361,6 +2368,8 @@ void x1eAdrenoServiceRefreshTelemetry()
+     svc->setProperty("X1EGpuStatusPageMaps", __atomic_load_n(&gPerfStatusPageMaps, __ATOMIC_RELAXED), 64);
+     svc->setProperty("X1EGpuManifestSubmits", __atomic_load_n(&gPerfManifestSubmits, __ATOMIC_RELAXED), 64);
+     svc->setProperty("X1EGpuManifestFlexSubmits", __atomic_load_n(&gPerfManifestFlexSubmits, __ATOMIC_RELAXED), 64);
++    svc->setProperty("X1EGpuManifestTooMany", __atomic_load_n(&gPerfManifestTooMany, __ATOMIC_RELAXED), 64);
++    svc->setProperty("X1EGpuManifestUnresolved", __atomic_load_n(&gPerfManifestUnresolved, __ATOMIC_RELAXED), 64);
+     uint32_t ptUsed = 0, ptMax = 0;
+     uint64_t ptL2Blocks = 0;
+     x1eGpuGetPtStats(&ptUsed, &ptMax, &ptL2Blocks);
+diff --git a/tools/stage1-kc/native-gpu/X1ERingDeps.h b/tools/stage1-kc/native-gpu/X1ERingDeps.h
+index 7a68d88..1695d29 100644
+--- a/tools/stage1-kc/native-gpu/X1ERingDeps.h
++++ b/tools/stage1-kc/native-gpu/X1ERingDeps.h
+@@ -268,7 +268,10 @@ public:
+         }
+         return true;
+     }
+-    void record(uint32_t r, const Batch &batch, uint64_t fence) {
++    // Returns false and records nothing when the ring's table is full. Later
++    // readers then miss this writer, but the submission itself must still go on.
++    bool record(uint32_t r, const Batch &batch, uint64_t fence) {
++        if (!room(r, batch)) return false;
+         Ring &q = rings[r];
+         for (uint32_t i = 0; i < batch.count; ++i) {
+             const Access &a = batch.items[i];
+@@ -278,6 +281,7 @@ public:
+             q.runs += a.view.map->count;
+             ++q.count;
+         }
++        return true;
+     }
+ };
+ // Most calls take one of the service-owned scratch slots. No 4 KiB
+diff --git a/tools/stage1-kc/native-gpu/X1ESurfaceFence.h b/tools/stage1-kc/native-gpu/X1ESurfaceFence.h
+index cef37b4..cffd470 100644
+--- a/tools/stage1-kc/native-gpu/X1ESurfaceFence.h
++++ b/tools/stage1-kc/native-gpu/X1ESurfaceFence.h
+@@ -22,6 +22,19 @@ struct X1ESurfaceFenceReply {
+     uint8_t  pad[2];
+ };
+ 
++// Whether a submission's access list names every surface it writes. The plugin says so with HAS_MANIFEST and COMPLETE; when an
++// import could not be resolved or did not fit it clears COMPLETE and gives a reason. The surface left out can be the one about to
++// be shown, so such a submission has to count as a possible write to any surface.
++static constexpr uint32_t kManifestWhole = 3u;               // HAS_MANIFEST | COMPLETE
++static constexpr uint32_t kManifestUnresolved = 1u << 8;     // reason: an import the plugin could not resolve
++static constexpr uint32_t kManifestTooMany = 1u << 12;       // reason: more imports than the list holds
++static constexpr uint32_t kManifestReasons = 0xff00u;
++
++inline bool manifestListsAllWrites(uint32_t flags)
++{
++    return (flags & kManifestWhole) == kManifestWhole && !(flags & kManifestReasons);
++}
++
+ template <typename Elapsed, typename Wait>
+ bool waitForScanout(const X1ESurfaceFenceReply &reply, uint64_t submitted, uint64_t budgetNs,
+                     Elapsed elapsed, Wait wait)
+@@ -38,6 +51,43 @@ bool waitForScanout(const X1ESurfaceFenceReply &reply, uint64_t submitted, uint6
+     return elapsed() < budgetNs;
+ }
+ 
++// A swap whose frame the GPU is still drawing. Completing it without a flip tells WindowServer that the previous buffer
++// left the screen; it then draws the next frame into the buffer being scanned out and the half-drawn tiles are visible.
++// So the previous frame stays up for as long as the GPU takes. Each slice re-checks `current` (display off, copy thread
++// stopping), and limitNs only bounds a hung GPU.
++static constexpr uint64_t kSwapWaitSliceNs = 60000000ULL;    // longer than the fence wait's 50 ms missed-IRQ check
++static constexpr uint64_t kSwapWaitLimitNs = 1000000000ULL;
++
++enum class SwapWait : uint8_t { Ready, Cancelled, GaveUp };
++
++template <typename Elapsed, typename Wait, typename Current>
++SwapWait waitForSwap(const X1ESurfaceFenceReply &reply, uint64_t submitted, Elapsed elapsed, Wait wait, Current current)
++{
++    for (;;) {
++        if (!current())
++            return SwapWait::Cancelled;
++        const uint64_t used = elapsed();
++        if (used >= kSwapWaitLimitNs)
++            return SwapWait::GaveUp;
++        const uint64_t left = kSwapWaitLimitNs - used;
++        const uint64_t slice = left < kSwapWaitSliceNs ? left : kSwapWaitSliceNs;
++        if (waitForScanout(reply, submitted, used + slice, elapsed, wait))
++            return current() ? SwapWait::Ready : SwapWait::Cancelled;
++        if (elapsed() - used < slice / 2u)   // refused rather than timed out (GPU not ready): do not spin
++            return SwapWait::GaveUp;
++    }
++}
++
++// Whether to complete a held swap although its flip was not seen to latch. `handledTicks` counts VBLs since the copy
++// thread staged the flip, 0 while it is still waiting for the GPU.
++static constexpr uint32_t kLatchFlushTicks = 8u;
++static constexpr uint64_t kLatchLimitNs = kSwapWaitLimitNs + 200000000ULL;
++
++inline bool presentLatchExpired(uint32_t handledTicks, uint64_t heldNs)
++{
++    return handledTicks ? handledTicks >= kLatchFlushTicks : heldNs >= kLatchLimitNs;
++}
++
+ class SurfaceFenceTable {
+ public:
+     static constexpr uint32_t kWays = 4u;
+diff --git a/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp b/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp
+index 6b231bf..6be70bb 100644
+--- a/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp
++++ b/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp
+@@ -96,6 +96,9 @@ void testRetirement()
+         ledger.record(r, writer, 0xffffffffULL);
+         ledger.record(r, writer, 0x100000000ULL);
+         assert(!ledger.room(r, writer) && ledger.room(r, reader));
++        // A full table drops the new entry only: no overwrite, no extra reference.
++        const uint32_t refs = m->refs;
++        assert(!ledger.record(r, writer, 0x100000001ULL) && m->refs == refs);
+         uint64_t target = 0;
+         assert(ledger.dependency(r, reader, target) && !target);
+         assert(ledger.dependency(r ^ 1, reader, target) && target == 0x100000000ULL);
+diff --git a/tools/stage1-kc/native-gpu/test_scanout_fences.cpp b/tools/stage1-kc/native-gpu/test_scanout_fences.cpp
+index f06edbb..279e79e 100644
+--- a/tools/stage1-kc/native-gpu/test_scanout_fences.cpp
++++ b/tools/stage1-kc/native-gpu/test_scanout_fences.cpp
+@@ -48,6 +48,33 @@ static void checkTable()
+     assert(table.overflowFence(0) && table.overflowFence(1));
+ }
+ 
++// A submission whose list was cut short can be drawing the very surface that is about to be shown without naming it.
++static void checkIncompleteManifest()
++{
++    assert(manifestListsAllWrites(3u) && manifestListsAllWrites(3u | 4u));   // 4: CPU tags, says nothing about completeness
++    assert(!manifestListsAllWrites(0u) && !manifestListsAllWrites(1u) && !manifestListsAllWrites(2u));
++    assert(!manifestListsAllWrites(1u | kManifestTooMany) && !manifestListsAllWrites(1u | kManifestUnresolved));
++    for (uint32_t bit = 8; bit < 16; ++bit)
++        assert(!manifestListsAllWrites(3u | 1u << bit));
++
++    const uint64_t shown[3] = {0x100000, 0x200000, 0x300000};
++    const uint64_t icon = 0x900000;
++    SurfaceFenceTable table;
++    X1ESurfaceFenceReply reply{};
++    uint64_t fence = 0;
++    for (uint32_t frame = 0; frame < 3000; ++frame) {
++        const uint64_t target = shown[frame % 3u];
++        const bool cut = frame > 3u && (frame & 1u);
++        const uint32_t flags = cut ? 1u | kManifestTooMany : 3u;
++        table.recordSubmit(cut ? &icon : &target, 1, manifestListsAllWrites(flags), ++fence, 0);
++        table.query(target, &reply);
++        assert(reply.matched && reply.ringFence[0] == fence);   // the flip waits for this frame's own drawing
++        table.recordSubmit(&icon, 1, true, ++fence, 1);         // a complete list elsewhere does not hold the frame up
++        table.query(target, &reply);
++        assert(reply.ringFence[0] == fence - 1u && !reply.ringFence[1]);
++    }
++}
++
+ static void checkDeadlines()
+ {
+     X1ESurfaceFenceReply reply{};
+@@ -84,10 +111,69 @@ static void checkDeadlines()
+     assert(!waitForScanout(reply, 12, 100, now, failNewer));
+ }
+ 
++static void checkSwapWait()
++{
++    X1ESurfaceFenceReply reply{};
++    reply.ringFence[0] = 10;
++    reply.ringFence[1] = 12;
++    reply.globalFence = 12;
++    constexpr uint64_t ms = 1000000ULL;
++    uint64_t clock = 0, drawnAt = 0, offAt = UINT64_MAX;
++    uint32_t calls = 0;
++    auto now = [&]() { return clock; };
++    auto current = [&]() { return clock < offAt; };
++    auto wait = [&](uint64_t, uint64_t remaining) {
++        ++calls;
++        assert(remaining && remaining <= kSwapWaitSliceNs);
++        if (clock >= drawnAt)
++            return true;
++        const uint64_t need = drawnAt - clock;
++        clock += need < remaining ? need : remaining;
++        return need <= remaining;
++    };
++    auto run = [&](uint64_t start, uint64_t drawn, uint64_t off) {
++        clock = start;
++        drawnAt = drawn;
++        offAt = off;
++        calls = 0;
++        return waitForSwap(reply, 12, now, wait, current);
++    };
++
++    // Every duration below the limit ends in a flip, including the 146 ms frame that used to be dropped at 67 ms
++    // and a frame that finishes exactly on a slice boundary.
++    for (uint64_t drawn = 0; drawn < 1000; ++drawn) {
++        assert(run(0, drawn * ms, UINT64_MAX) == SwapWait::Ready);
++        assert(clock == drawn * ms);
++    }
++    // A hung GPU: bounded, and the request's own queueing time counts.
++    assert(run(0, UINT64_MAX, UINT64_MAX) == SwapWait::GaveUp && clock == kSwapWaitLimitNs);
++    assert(run(990 * ms, UINT64_MAX, UINT64_MAX) == SwapWait::GaveUp && clock == kSwapWaitLimitNs);
++    assert(run(2 * kSwapWaitLimitNs, 0, UINT64_MAX) == SwapWait::GaveUp && !calls);
++    // Display off or thread stopping: noticed within one slice, and never flipped even if the frame got ready.
++    assert(run(0, UINT64_MAX, 0) == SwapWait::Cancelled && !calls);
++    assert(run(0, UINT64_MAX, 130 * ms) == SwapWait::Cancelled && clock <= 130 * ms + kSwapWaitSliceNs);
++    assert(run(0, 50 * ms, 40 * ms) == SwapWait::Cancelled);
++    // A wait that is refused at once must not spin until the limit.
++    calls = 0;
++    clock = 0;
++    offAt = UINT64_MAX;
++    auto refuse = [&](uint64_t, uint64_t) { ++calls; clock += 100; return false; };
++    assert(waitForSwap(reply, 12, now, refuse, current) == SwapWait::GaveUp && calls == 1);
++
++    // The latch outlasts the wait, and a flip staged late still gets its full latch time.
++    assert(!presentLatchExpired(0, kSwapWaitLimitNs));
++    assert(presentLatchExpired(0, kLatchLimitNs));
++    assert(!presentLatchExpired(1, kLatchLimitNs));
++    assert(!presentLatchExpired(kLatchFlushTicks - 1, 0));
++    assert(presentLatchExpired(kLatchFlushTicks, 0));
++}
++
+ int main()
+ {
+     checkTable();
++    checkIncompleteManifest();
+     checkDeadlines();
++    checkSwapWait();
+     FenceRingMap mapping;
+     uint32_t ring = 99;
+     assert(!mapping.ringOf(0, &ring));
+@@ -100,5 +186,5 @@ int main()
+     assert(mapping.ringOf(UINT32_MAX, &ring) && ring == 1);
+     mapping.reset();
+     assert(!mapping.ringOf(UINT32_MAX, &ring));
+-    puts("PASS dual ring deadlines, slot eviction, recovery epochs and fence rollover");
++    puts("PASS dual ring deadlines, swap waits, slot eviction, recovery epochs and fence rollover");
+ }
+diff --git a/tools/stage4-native-metal/probes/cross_ring_reads.mm b/tools/stage4-native-metal/probes/cross_ring_reads.mm
+new file mode 100644
+index 0000000..7bef5ec
+--- /dev/null
++++ b/tools/stage4-native-metal/probes/cross_ring_reads.mm
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: MIT
++// clang++ -O2 -std=c++17 -fobjc-arc cross_ring_reads.mm -framework AppKit -framework Metal -framework QuartzCore \
++//     -framework IOSurface -o cross_ring_reads
++// ./cross_ring_reads [rounds] [submissions of slow work]     opens a small borderless window for a few seconds
++//
++// Does WindowServer wait for an IOSurface whose GPU writes are submitted but not finished? Two layers change in one
++// transaction. The left surface is complete, the right one has slow GPU work in front of its fill. The window may show
++// the old pair or the new pair; the new left side next to the old right side means the compositor read a surface that
++// the client was still drawing. The slow work goes in several submissions so that a higher-priority ring can cut in.
++#import <AppKit/AppKit.h>
++#import <IOSurface/IOSurface.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
++#include <cstdio>
++#include <dlfcn.h>
++
++static constexpr int kSize = 256, kSurfaces = 3;
++typedef CGImageRef (*Capture)(CGRect, uint32_t, uint32_t, uint32_t);
++
++static NSString *const kSource = @R"(#include <metal_stdlib>
++using namespace metal;
++kernel void slow(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) {
++    float v = i;
++    for (int j = 0; j < 1000; j++) v = fma(v, 0.999f, 0.5f);
++    o[i & 262143] = v;
++}
++kernel void fill(texture2d<float, access::write> t [[texture(0)]], device const float *o [[buffer(0)]],
++                 constant float4 &c [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
++    t.write(c + (o[p.x] > 1e30f ? 1.0f : 0.0f), p);
++})";
++
++// One of eight colours, one bit per channel, at a point given in percent.
++static int colourAt(CGImageRef image, int x, int y) {
++    const size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
++    uint8_t px[4] = {};
++    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGContextRef c = CGBitmapContextCreate(px, 1, 1, 8, 4, space, kCGImageAlphaPremultipliedLast);
++    CGContextDrawImage(c, CGRectMake(-double(w) * x / 100, -double(h) * y / 100, w, h), image);
++    CGContextRelease(c);
++    CGColorSpaceRelease(space);
++    return (px[0] > 127) | (px[1] > 127) << 1 | (px[2] > 127) << 2;
++}
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        const int rounds = argc > 1 ? atoi(argv[1]) : 60, slow = argc > 2 ? MAX(atoi(argv[2]), 1) : 3;
++        auto capture = (Capture)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
++        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++        NSError *error = nil;
++        id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
++        auto pipeline = [&](NSString *name) {
++            return [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&error];
++        };
++        id<MTLComputePipelineState> slowState = pipeline(@"slow"), fillState = pipeline(@"fill");
++        if (!capture || !slowState || !fillState) {
++            fprintf(stderr, "setup: %s\n", error.localizedDescription.UTF8String ?: "no window capture");
++            return 2;
++        }
++        id<MTLCommandQueue> queue = [device newCommandQueue];
++        id<MTLBuffer> scratch = [device newBufferWithLength:1 << 20 options:MTLResourceStorageModePrivate];
++
++        [NSApplication sharedApplication];
++        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
++        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 420, kSize, kSize / 2)
++                                                       styleMask:NSWindowStyleMaskBorderless
++                                                         backing:NSBackingStoreBuffered
++                                                           defer:NO];
++        window.level = NSFloatingWindowLevel;
++        window.contentView.wantsLayer = YES;
++        [window orderFrontRegardless];
++        CALayer *left = [CALayer layer], *right = [CALayer layer];
++        left.frame = CGRectMake(0, 0, kSize / 2, kSize / 2);
++        right.frame = CGRectMake(kSize / 2, 0, kSize / 2, kSize / 2);
++        for (CALayer *l in @[ left, right ]) {
++            l.opaque = YES;
++            [window.contentView.layer addSublayer:l];
++        }
++        [CATransaction flush];
++        const uint32_t windowId = (uint32_t)window.windowNumber;
++
++        static IOSurfaceRef surface[2][kSurfaces];
++        static id<MTLTexture> texture[2][kSurfaces];
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                      width:kSize
++                                                                                     height:kSize
++                                                                                  mipmapped:NO];
++        td.usage = MTLTextureUsageShaderWrite;
++        td.storageMode = MTLStorageModeShared;
++        for (int side = 0; side < 2; side++) {
++            for (int i = 0; i < kSurfaces; i++) {
++                surface[side][i] = IOSurfaceCreate((__bridge CFDictionaryRef) @{
++                    (id)kIOSurfaceWidth : @(kSize),
++                    (id)kIOSurfaceHeight : @(kSize),
++                    (id)kIOSurfaceBytesPerElement : @4,
++                    (id)kIOSurfacePixelFormat : @((unsigned)'BGRA')
++                });
++                texture[side][i] = [device newTextureWithDescriptor:td iosurface:surface[side][i] plane:0];
++            }
++        }
++
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++          auto submit = [&](id<MTLTexture> target, int colour) {
++              id<MTLCommandBuffer> cb = [queue commandBuffer];
++              id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++              const float c[4] = {float(colour & 1), float(colour >> 1 & 1), float(colour >> 2 & 1), 1};
++              [e setComputePipelineState:target ? fillState : slowState];
++              [e setBuffer:scratch offset:0 atIndex:0];
++              if (target) {
++                  [e setTexture:target atIndex:0];
++                  [e setBytes:c length:sizeof c atIndex:1];
++                  [e dispatchThreads:MTLSizeMake(kSize, kSize, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++              } else {
++                  [e dispatchThreads:MTLSizeMake(1 << 20, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
++              }
++              [e endEncoding];
++              [cb commit];
++              return cb;
++          };
++          int stale = 0, missing = 0;
++          double busyMs = 0;
++          usleep(300000);
++          for (int n = 0; n < rounds; n++) {
++              @autoreleasepool {
++                  const int i = n % kSurfaces, colour = n % 6 + 1;
++                  [submit(texture[0][i], colour) waitUntilCompleted];
++                  id<MTLCommandBuffer> first = nil;
++                  for (int k = 0; k < slow; k++) {
++                      id<MTLCommandBuffer> cb = submit(nil, 0);
++                      if (!first) first = cb;
++                  }
++                  id<MTLCommandBuffer> last = submit(texture[1][i], colour);
++                  [last waitUntilScheduled];
++                  const double start = CACurrentMediaTime();
++                  [CATransaction begin];
++                  [CATransaction setDisableActions:YES];
++                  left.contents = (__bridge id)surface[0][i];
++                  right.contents = (__bridge id)surface[1][i];
++                  [CATransaction commit];
++                  [CATransaction flush];
++                  bool torn = false, shown = false;
++                  while (!shown && CACurrentMediaTime() - start < 0.12) {
++                      CGImageRef image = capture(CGRectNull, kCGWindowListOptionIncludingWindow, windowId,
++                                                 kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
++                      if (!image) continue;
++                      const int a = colourAt(image, 25, 50), b = colourAt(image, 75, 50);
++                      CGImageRelease(image);
++                      torn |= a == colour && b != colour;
++                      shown = a == colour && b == colour;
++                  }
++                  [last waitUntilCompleted];
++                  busyMs += (last.GPUEndTime - first.GPUStartTime) * 1e3;
++                  stale += torn;
++                  missing += !shown;
++                  usleep(8000);
++              }
++          }
++          printf("%s: %d of %d updates showed an unfinished surface, %d not on screen within 120 ms, "
++                 "%d slow submissions, %.1f ms\n",
++                 device.name.UTF8String, stale, rounds, missing, slow, busyMs / rounds);
++          exit(stale != 0);
++        });
++        [NSApp run];
++    }
++    return 0;
++}

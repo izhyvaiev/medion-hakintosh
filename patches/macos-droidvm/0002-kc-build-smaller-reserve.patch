@@ -1,0 +1,18 @@
+kc-build: reserve less room for the NPU driver
+
+Its data is small since snapdragon-hackintosh/0036. The old reserve took the gap that the display driver needs once SMB and NFS stay in.
+---
+
+--- a/scripts/kc-build.py
++++ b/scripts/kc-build.py
+@@ -299,8 +299,8 @@
+                         at = max(at, end)
+                     return best
+                 if not held:
+-                    gap = best_gap(0xc800)
+-                    held.append((gap[1], gap[1] + 0xc800) if gap else (0, 0))
++                    gap = best_gap(0x3800)
++                    held.append((gap[1], gap[1] + 0x3800) if gap else (0, 0))
+                     used.append(held[0])
+                 if current.get('bundle') == 'com.x1e.driver.CdspNpu' and held[0] in used:
+                     used.remove(held[0])

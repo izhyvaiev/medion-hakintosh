@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] power: on battery memory and graphics follow the real load
+
+No top memory speed only because a video plays or the pointer moved; drawing is not "compute". debug.medion_lean (3 = on).
+Also upstream 330ba16 (still cursor is no input) and 36ca554. Nothing changes on the charger.
+---
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp   | 25 ++++++++++---------
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.h     |  1 +
+ .../stage1-kc/native-gpu/X1EAdrenoService.cpp |  6 +++++
+ tools/stage1-kc/native-gpu/X1EGpuSaver.h      | 24 ++++++++++++++++++
+ tools/stage1-kc/native-gpu/test_gpu_saver.cpp | 14 +++++++++++
+ 5 files changed, 58 insertions(+), 12 deletions(-)
+ create mode 100644 tools/stage1-kc/native-gpu/X1EGpuSaver.h
+ create mode 100644 tools/stage1-kc/native-gpu/test_gpu_saver.cpp
+
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+index 308dc41..df68cf4 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -10,6 +10,7 @@
+ #include "X1EAdrenoCp.h"
+ #include "X1EAdrenoService.h"
+ #include "X1EGpuDcvsPolicy.h"
++#include "X1EGpuSaver.h"
+ #include "X1EGpuSlumberPolicy.h"
+ #include "X1EGpuTlbBatch.h"
+ #include "X1EPlatformShared.h"
+@@ -1370,6 +1371,8 @@ static void gpuDcvsThread(void *, wait_result_t)
+         int32_t cBoost = __atomic_load_n(&gX1EGpuComputeBoost, __ATOMIC_RELAXED);
+         X1EPlatformShared *saverShared = x1ePlatformShared();
+         const bool saver = saverShared && __atomic_load_n(&saverShared->batterySaver, __ATOMIC_RELAXED) != 0u;
++        const uint32_t lean = saver ? static_cast<uint32_t>(__atomic_load_n(&gMedionLean, __ATOMIC_RELAXED)) : 0u;
++        if (lean & x1e_gpusaver::kCompute) cBoost = 0;
+         if (saver) {
+             rtSwapOpp = rtAnimOpp = 0;
+             if (rtTarget < 60) rtTarget = 60;
+@@ -1421,16 +1424,13 @@ static void gpuDcvsThread(void *, wait_result_t)
+         }
+         const bool animActive = (rtAnimOpp > 0 && swapAnimStreak >= 3u &&
+                                  (!shared || __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u));
+-        if ((inputActive || animActive) && ddrFloor != 0)
+-            minBwIdx = 8u;
+-        if (ddrFloor != 0 &&
+-            ((shared && (__atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u ||
+-                         __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
+-                         __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u)) ||
+-             cur >= 9u)) {
+-            if (minBwIdx < 8u)
+-                minBwIdx = 8u;
+-        }
++        x1e_gpusaver::Load load = {
++            inputActive, animActive,
++            shared && __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u,
++            shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u,
++            shared ? __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) : 0u, 0u, cur
++        };
++        minBwIdx = x1e_gpusaver::memoryFloor(load, ddrFloor != 0, (lean & x1e_gpusaver::kMemory) != 0u);
+ 
+         const bool ringBusy = x1eGpuRingBusy();
+         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
+@@ -1568,8 +1568,8 @@ static void gpuDcvsThread(void *, wait_result_t)
+                 dcvsState.downCount = 0u;
+             }
+         }
+-        if (ddrFloor != 0 && sampleBusyPct >= 55u && minBwIdx < 8u)
+-            minBwIdx = 8u;
++        load.gpuPct = sampleBusyPct;
++        minBwIdx = x1e_gpusaver::memoryFloor(load, ddrFloor != 0, (lean & x1e_gpusaver::kMemory) != 0u);
+ 
+         want = x1e_dcvs::clampOpp(want, minOpp, effMaxOpp);
+         uint32_t wantBw = bwIndexForOpp(want);
+@@ -1625,6 +1625,7 @@ volatile int32_t gX1EGpuDcvsSwapOpp = 9;
+ volatile int32_t gX1EGpuAnimOpp = 10;
+ volatile int32_t gX1EGpuComputeBoost = 0;
+ volatile int32_t gX1EDdrBwFloor = 1;
++volatile int32_t gMedionLean = x1e_gpusaver::kMemory | x1e_gpusaver::kCompute;     // debug.medion_lean
+ volatile int32_t gX1EGpuSlumberMode = 0;
+ volatile int32_t gX1EGpuSlumberMs = 500;
+ volatile int32_t gX1EGpuSleepClkGate = 1; // off until switched on
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
+index 9d8719c..a0ea637 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
+@@ -72,6 +72,7 @@ extern volatile int32_t gX1EGpuDcvsSwapOpp;
+ extern volatile int32_t gX1EGpuAnimOpp;
+ extern volatile int32_t gX1EGpuComputeBoost;
+ extern volatile int32_t gX1EDdrBwFloor;
++extern volatile int32_t gMedionLean;        // on battery: bit 0 no top memory speed, bit 1 no "compute" clock for ordinary drawing
+ extern volatile int32_t gX1EGpuSlumberMode;
+ extern volatile int32_t gX1EGpuSlumberMs;
+ extern volatile int32_t gX1EGpuSleepClkGate;
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index e74b081..ef0b242 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -1988,6 +1988,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ddr_bw_floor,
+                   const_cast<int32_t *>(&gX1EDdrBwFloor), (0 << 16) | 1,
+                   x1eGpuDcvsSysctl, "I",
+                   "X1E M3/S1: independent MC0/SH0 DDR bandwidth floor voting (0=off, 1=on)");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_lean,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  const_cast<int32_t *>(&gMedionLean), (0 << 16) | 3,
++                  x1eGpuDcvsSysctl, "I",
++                  "On battery: 1 no top memory speed for video or input, 2 no top graphics clock for ordinary drawing, 3 both");
+ 
+ static int x1eGpu2mPagesSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+@@ -2259,6 +2264,7 @@ void x1eAdrenoServicePublish()
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_depth);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_pace_ms);
+         sysctl_register_oid(&sysctl__debug_x1e_ddr_bw_floor);
++        sysctl_register_oid(&sysctl__debug_medion_lean);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_2m_pages);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_va);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_llcc);
+diff --git a/tools/stage1-kc/native-gpu/X1EGpuSaver.h b/tools/stage1-kc/native-gpu/X1EGpuSaver.h
+new file mode 100644
+index 0000000..f8492d0
+--- /dev/null
++++ b/tools/stage1-kc/native-gpu/X1EGpuSaver.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: MIT
++// On battery: memory and graphics clock follow the real load. Without this the memory is asked for its top speed (index 8, 16.5 GB/s)
++// whenever a video plays or the pointer moved, and ordinary drawing of a browser counts as "compute" and gets the top graphics clock.
++// Measured on the Medion with a 1080p30 video: 9.9 -> 9.46 W, picture fine. Pure logic, see test_gpu_saver.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace x1e_gpusaver {
++static constexpr uint32_t kMemory = 1u, kCompute = 2u;      // debug.medion_lean
++static constexpr uint32_t kTopBw = 8u;
++
++struct Load {
++    bool input, animation, video, npu;                      // what happens now
++    uint32_t cpuPct, gpuPct, gpuLevel;                      // busiest processor cluster, graphics, its clock step
++};
++
++// The lowest memory speed index to ask for. enabled: debug.x1e_ddr_bw_floor.
++static inline uint32_t memoryFloor(const Load &l, bool enabled, bool lean)
++{
++    if (!enabled) return 0u;
++    if (lean) return l.npu || l.gpuLevel >= 9u || l.cpuPct >= 95u ? kTopBw : 0u;      // real work only
++    return l.input || l.animation || l.video || l.npu || l.cpuPct >= 45u || l.gpuLevel >= 9u || l.gpuPct >= 55u ? kTopBw : 0u;
++}
++}
+diff --git a/tools/stage1-kc/native-gpu/test_gpu_saver.cpp b/tools/stage1-kc/native-gpu/test_gpu_saver.cpp
+new file mode 100644
+index 0000000..27d5ae9
+--- /dev/null
++++ b/tools/stage1-kc/native-gpu/test_gpu_saver.cpp
+@@ -0,0 +1,14 @@
++#include "X1EGpuSaver.h"
++#include <cstdio>
++#include <initializer_list>
++using namespace x1e_gpusaver;
++static int bad = 0;
++#define CK(c) do { if (!(c)) { bad++; printf("WRONG line %d: %s\n", __LINE__, #c); } } while (0)
++int main() {
++    const Load video = { false, false, true, false, 50, 12, 4 }, pointer = { true, true, false, false, 10, 5, 6 }, rest = {}, game = { true, true, false, false, 60, 90, 11 },
++               npu = { false, false, false, true, 5, 0, 0 }, build = { false, false, false, false, 100, 0, 0 }, slowGpu = { false, false, false, false, 20, 70, 4 };
++    for (const Load &l : { video, pointer, slowGpu }) { CK(memoryFloor(l, true, true) == 0); CK(memoryFloor(l, true, false) == 8); }
++    for (const Load &l : { game, npu, build }) CK(memoryFloor(l, true, true) == 8 && memoryFloor(l, true, false) == 8 && memoryFloor(l, false, false) == 0);
++    CK(memoryFloor(rest, true, false) == 0 && memoryFloor(rest, true, true) == 0);
++    printf(bad ? "%d WRONG\n" : "gpu saver: all ok\n", bad); return bad != 0;
++}

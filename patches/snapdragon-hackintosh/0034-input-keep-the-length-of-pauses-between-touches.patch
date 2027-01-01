@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] input: keep the length of pauses between touches
+
+From Snapdragon-Hackintosh d94b3a4 by JohnWJ-co. Two slow taps could arrive as a double click.
+---
+ tools/stage1-kc/native-input/hid-mt2.c        |  9 ++--
+ tools/stage1-kc/native-input/hid-mt2.h        |  6 +++
+ .../stage1-kc/native-input/test_trackpad.cpp  | 54 ++++++++++++++++++-
+ 3 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/tools/stage1-kc/native-input/hid-mt2.c b/tools/stage1-kc/native-input/hid-mt2.c
+index 9600004..36030e0 100644
+--- a/tools/stage1-kc/native-input/hid-mt2.c
++++ b/tools/stage1-kc/native-input/hid-mt2.c
+@@ -230,17 +230,19 @@ static uint32_t travel_um(const struct hid_mt2 *m, const struct hid_mt2_track *t
+ 
+ /* M11: every frame at least 1 ms after the previous one, on the device's clock when it has one.
+  * device: a touchpad report (scan time valid if has_scan): its time is the previous report's plus
+- * the Scan Time delta (0.1..100 ms), else the host's delta clamped to 1..100 ms; a tick (device 0)
++ * the Scan Time delta (0.1..100 ms) while reports keep coming, else the host's delta since the last
++ * frame, 1 ms..HID_MT2_PAUSE_MAX_US, so a pause between touches keeps its length; a tick (device 0)
+  * advances by the host's delta. Returns the frame's 21-bit millisecond field. */
+ static uint32_t stamp(struct hid_mt2 *m, int device, uint32_t scan, int has_scan, uint64_t now)
+ {
+     uint64_t host = now > m->last_host_us ? now - m->last_host_us : 0, t, ms;
+-    uint64_t host_dt = host < 1000u ? 1000u : host > 100000u ? 100000u : host;
++    uint64_t host_dt = host < 1000u ? 1000u : host > HID_MT2_PAUSE_MAX_US ? HID_MT2_PAUSE_MAX_US : host;
+     uint32_t d = (scan - m->last_scan) & 0xffffu;
+     if (!m->have_time) {
+         m->have_time = 1;
+         t = 1000000u;
+-    } else if (device && has_scan && m->have_scan && d >= 1u && d <= 1000u) {
++    } else if (device && has_scan && m->have_scan && d >= 1u && d <= 1000u &&
++               now - m->report_host_us < HID_MT2_SCAN_TRUST_US) {
+         t = m->frame_us + (uint64_t)d * 100u;
+     } else {
+         if (device && has_scan && m->have_scan)
+@@ -259,6 +261,7 @@ static uint32_t stamp(struct hid_mt2 *m, int device, uint32_t scan, int has_scan
+     m->last_host_us = now;
+     if (device) {
+         m->frame_us = t;
++        m->report_host_us = now;
+         m->last_scan = scan;
+         m->have_scan = (uint8_t)(has_scan != 0);
+     }
+diff --git a/tools/stage1-kc/native-input/hid-mt2.h b/tools/stage1-kc/native-input/hid-mt2.h
+index a3bc123..9fd07f5 100644
+--- a/tools/stage1-kc/native-input/hid-mt2.h
++++ b/tools/stage1-kc/native-input/hid-mt2.h
+@@ -92,6 +92,11 @@ extern "C" {
+ #define HID_MT2_Y_CENTRE        5000      /* the parsers add it to 2y */
+ #define HID_MT2_JUMP_UM         20000u    /* one frame's travel above this is a new touch (F6) */
+ #define HID_MT2_TICK_US         8000u     /* trailing frames at most this often (one poll) */
++/* The gesture engine times double taps, tap-drags and edge gestures by the frames' own clock, so a
++ * pause between touches must last as long there as it did. Longer pauses count as this much, far
++ * past any gesture's window and far below the 21-bit field's wrap (2097 s). */
++#define HID_MT2_PAUSE_MAX_US    10000000u
++#define HID_MT2_SCAN_TRUST_US   1000000u  /* Scan Time wraps every 6.55 s: past this, use the host's clock */
+ 
+ enum hid_mt2_init_result {
+     HID_MT2_OK = 0,
+@@ -123,6 +128,7 @@ struct hid_mt2 {
+     uint8_t button, idle_pending, have_time, have_scan;
+     uint32_t last_scan;
+     uint64_t dev_us, frame_us, last_host_us, last_ms;   /* device clock: now, at the last report */
++    uint64_t report_host_us;                  /* host clock at the last report */
+     struct hid_mt2_stats stats;
+ };
+ 
+diff --git a/tools/stage1-kc/native-input/test_trackpad.cpp b/tools/stage1-kc/native-input/test_trackpad.cpp
+index 88cacd9..0709ec5 100644
+--- a/tools/stage1-kc/native-input/test_trackpad.cpp
++++ b/tools/stage1-kc/native-input/test_trackpad.cpp
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <initializer_list>
+ #include <stdio.h>
+ 
+ #define X1E_TRACKPAD_TEST 1
+@@ -192,12 +193,63 @@ static void testFourFingerSwipe(bool interrupt)
+     assert(!X1ETrackpadSwipe::compatible(layout));
+ }
+ 
++static uint32_t frameMs(const uint8_t *report)
++{
++    const uint8_t *frame = report + HID_MT2_HEADER_BYTES;
++    return (frame[1] >> 3) | uint32_t(frame[2]) << 5 | uint32_t(frame[3]) << 13;
++}
++
++// One finger touches for 5 reports, lifts, and touches again after pauseUs: the frames' clock must
++// show that pause, or the gesture engine takes unrelated touches for a double tap.
++static void testPause(uint64_t pauseUs, uint32_t minMs, uint32_t maxMs, bool hasScan)
++{
++    struct hid_mt2 sensor = {};
++    auto layout = makeLayout();
++    assert(hid_mt2_init(&sensor, &layout) == HID_MT2_OK);
++    uint8_t report[HID_MT2_MAX_REPORT] = {};
++    uint64_t nowUs = 5000000u;
++    struct hid_ptp_contact contact = {};
++    contact.x = contact.y = 1000;
++    contact.confident = 1;
++    auto send = [&](bool tip) {
++        contact.tip = tip;
++        assert(hid_mt2_frame(&sensor, &contact, 1, 0, uint32_t(nowUs / 100u) & 0xffffu, hasScan, nowUs,
++                             report, sizeof(report)));
++        return frameMs(report);
++    };
++    uint32_t last = 0;
++    for (int touch = 0; touch < 2; ++touch) {
++        for (int i = 0; i < 5; ++i, nowUs += 7000u) {
++            const uint32_t ms = send(true);
++            if (i)
++                assert(ms - last == 7);
++            else if (touch)
++                assert(ms - last >= minMs && ms - last <= maxMs);
++            last = ms;
++        }
++        last = send(false);
++        const uint64_t liftUs = nowUs;
++        for (int i = 0; i < 4; ++i) {
++            nowUs += 8000u;
++            (void)hid_mt2_tick(&sensor, nowUs, report, sizeof(report));
++        }
++        assert(!hid_mt2_busy(&sensor));
++        nowUs = liftUs + pauseUs;
++    }
++}
++
+ int main()
+ {
++    for (bool hasScan : { true, false }) { // 6.6 s: Scan Time has wrapped to a short delta
++        for (uint64_t pauseUs : { 60000u, 150000u, 400000u, 2000000u, 6553600u, 6600000u })
++            testPause(pauseUs, uint32_t(pauseUs / 1000u) - 2, uint32_t(pauseUs / 1000u) + 2, hasScan);
++        // The cap counts from the trailing frames after the lift, up to 32 ms later.
++        testPause(3600000000u, HID_MT2_PAUSE_MAX_US / 1000u, HID_MT2_PAUSE_MAX_US / 1000u + 34, hasScan);
++    }
+     testSchedule();
+     testVendorFeature(0xc6, 1280); // Unrelated oversized feature
+     testVendorFeature(0xc5, 4);    // Same usage as the blob, outside Touch Pad
+     testFourFingerSwipe(false);
+     testFourFingerSwipe(true);
+-    puts("trackpad PASS: idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
++    puts("trackpad PASS: pauses between touches, idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
+ }

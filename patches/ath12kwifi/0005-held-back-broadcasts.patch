@@ -1,0 +1,46 @@
+wifi: accept broadcasts the access point held back for a dozing station
+
+Ath12kWifi pull request 27, with a switch and a counter. The firmware reports such frames without a station number; they were dropped.
+---
+
+--- a/out/ath12k-src/wifi7/dp_rx.c
++++ b/out/ath12k-src/wifi7/dp_rx.c
+@@ -323,6 +323,9 @@
+ 			   CHECKSUM_NONE : CHECKSUM_UNNECESSARY;
+ }
+ 
++/* Board switch and counter (debug.medion_wifi_group): broadcast frames after the access point held them back for a sleeping station. */
++unsigned int nw_group_peer_fix = 1, nw_group_peer_count;
++
+ static void ath12k_wifi7_dp_rx_h_mpdu(struct ath12k_pdev_dp *dp_pdev,
+ 				      struct sk_buff *msdu,
+ 				      struct hal_rx_desc *rx_desc,
+@@ -347,6 +350,28 @@
+ 		rxcb->peer_id = rx_info->peer_id;
+ 
+ 	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
++	/* WCN7850 may report ID zero for buffered group frames after DTIM.
++	 * Preserve a valid zero mapping. Only native Wi-Fi carries addr2 here.
++	 * This recovers the peer, never the hardware decryption verdict.
++	 */
++	if (READ_ONCE(nw_group_peer_fix) && !peer && !rxcb->peer_id && rxcb->is_mcbc &&
++	    rx_info->decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI &&
++	    msdu->len >= sizeof(struct ieee80211_hdr_3addr)) {
++		struct ath12k_dp *dp = dp_pdev->dp;
++		struct ath12k_dp_link_peer *link;
++
++		hdr = (struct ieee80211_hdr *)msdu->data;
++		spin_lock_bh(&dp->dp_lock);
++		link = ath12k_dp_link_peer_find_by_addr(dp, hdr->addr2);
++		if (link && link->dp_peer &&
++		    ath12k_dp_peer_find_by_peerid(dp_pdev, link->peer_id) == link->dp_peer) {
++			peer = link->dp_peer;
++			rxcb->peer_id = link->peer_id;
++			rx_info->peer_id = link->peer_id;
++			WRITE_ONCE(nw_group_peer_count, nw_group_peer_count + 1);
++		}
++		spin_unlock_bh(&dp->dp_lock);
++	}
+ 	if (peer) {
+ 		/* resetting mcbc bit because mcbc packets are unicast
+ 		 * packets only for AP as STA sends unicast packets.

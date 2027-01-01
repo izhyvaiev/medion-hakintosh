@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] power: read the memory speed; the graphics clock thread naps
+ when idle
+
+debug.medion_memory: milliseconds at each memory speed (as Linux qcom_stats.c reads it). debug.medion_lean bit 4: nap.
+---
+ .../native-display/MedionMemorySpeed.h        | 45 +++++++++++++++++++
+ .../native-display/X1EGopDisplay.cpp          |  2 +
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp   | 35 +++++++++++----
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.h     |  2 +-
+ .../stage1-kc/native-gpu/X1EAdrenoService.cpp |  4 +-
+ tools/stage1-kc/native-gpu/X1EGpuSaver.h      |  2 +-
+ 6 files changed, 78 insertions(+), 12 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/MedionMemorySpeed.h
+
+diff --git a/tools/stage1-kc/native-display/MedionMemorySpeed.h b/tools/stage1-kc/native-display/MedionMemorySpeed.h
+new file mode 100644
+index 0000000..17e2454
+--- /dev/null
++++ b/tools/stage1-kc/native-display/MedionMemorySpeed.h
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: MIT
++// debug.medion_memory: how long the memory ran at each speed since the start, as Linux reads it (drivers/soc/qcom/qcom_stats.c):
++// "freqsync" makes the always-on processor write its counters out, then the table is read. Two readings give the share of each
++// speed in between. Nothing is changed and nothing runs unless somebody asks. Include after X1EAdspPas.h.
++#pragma once
++
++static int medionMemorySysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    if (req->newptr) return EPERM;
++    char text[640] = "";
++    if (!req->oldptr) return SYSCTL_OUT(req, text, sizeof(text));       // only the room needed was asked for
++    {
++        static volatile uint32_t busy = 0u;
++        const X1EPlatformShared *shared = x1ePlatformShared();
++        if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) return EBUSY;
++        if (!x1e_adsp_pas::gAossW.va || x1e_adsp_pas::gPas.stage < 12) return ENODEV;      // its owner has not finished with it yet
++        if (__atomic_exchange_n(&busy, 1u, __ATOMIC_ACQ_REL)) return EBUSY;
++        QcomQmp qmp{};
++        qcom_qmp_init(&qmp, reinterpret_cast<volatile uint32_t *>(x1e_adsp_pas::gAossW.va), x1e_adsp_pas::kAossSize, x1e_adsp_pas::kickAop, nullptr);
++        for (unsigned t = 0; t < 50u && qcom_qmp_step(&qmp) > 0 && qmp.state != QcomQmpOpen; ++t) IOSleep(2);
++        bool fresh = false;
++        if (qmp.state == QcomQmpOpen && qcom_qmp_send(&qmp, "{class: ddr, action: freqsync}") == QcomQmpSending) {
++            for (unsigned t = 0; t < 100u && qcom_qmp_step(&qmp) != QcomQmpOpen; ++t) IOSleep(2);
++            fresh = qmp.state == QcomQmpOpen;
++            if (!fresh) qcom_qmp_abandon(&qmp);
++        }
++        x1e_adsp_pas::Window w{};
++        if (w.open(0x0C3F0000ULL, 0x1000u)) {
++            const uint32_t entries = w.rd32(0xb8u) == 0xA1157A75u ? w.rd32(0xbcu) : 0u;
++            int n = snprintf(text, sizeof(text), "%s", fresh ? "fresh" : "old");
++            for (uint32_t i = 0; i < entries && entries <= 20u && n > 0 && n < 600; ++i) {
++                const uint32_t at = 0xc0u + i * 16u, name = w.rd32(at), count = w.rd32(at + 4u);
++                const uint64_t ms = (static_cast<uint64_t>(w.rd32(at + 12u)) << 32 | w.rd32(at + 8u)) / 19200u;
++                if (!count) continue;
++                if (((name >> 8) & 0xffu) == 1u) { if (name >> 16) n += snprintf(text + n, sizeof(text) - size_t(n), " %uMHz=%llu", name >> 16, ms); }
++                else n += snprintf(text + n, sizeof(text) - size_t(n), " rest%x=%llu", name & 0xffu, ms);
++            }
++            w.close();
++        }
++        __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
++    }
++    return sysctl_handle_string(oidp, text, sizeof(text), req);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, medionMemorySysctl, "A",
++                  "milliseconds the memory spent at each speed since start");
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 9ed1444..d3e0b67 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -5111,6 +5111,7 @@ static int medionRailsSysctl(struct sysctl_oid *oidp, void *, int bus, struct sy
+ }
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_rail_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, medionRailsSysctl, "I", "after video: 1 = mxc off, 2 = mmcx down to the screen's level too");
++#include "MedionMemorySpeed.h"
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_sound_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int32_t *>(&x1e_audio::gMedionSoundIdle), 0,
+                   sysctl_handle_int, "I", "sound worker sleeps up to 20 ms while nothing plays (0 = 3 ms)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_video, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int32_t *>(&x1e_vpu33::gMedionVideo), 0,
+@@ -5259,6 +5260,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_vpu_sleep_mode);
+     sysctl_register_oid(&sysctl__debug_medion_rail_release);
+     sysctl_register_oid(&sysctl__debug_medion_video);
++    sysctl_register_oid(&sysctl__debug_medion_memory);
+     sysctl_register_oid(&sysctl__debug_medion_sound_idle);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_sleep_mode);
+     sysctl_register_oid(&sysctl__debug_medion_panel);
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+index df68cf4..04a998f 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -1253,6 +1253,20 @@ static void sleepDcvsSliceMs(uint32_t ms)
+     thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++// On battery with nothing to draw: ten looks a second instead of a hundred. The next submission ends it at once.
++static volatile uint32_t gDcvsNap = 0u;
++static void napDcvs(uint64_t seenActivity)
++{
++    uint64_t deadline = 0;
++    clock_interval_to_deadline(100u, NSEC_PER_MSEC, &deadline);
++    __atomic_store_n(&gDcvsNap, 1u, __ATOMIC_SEQ_CST);
++    assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gGmu.dcvsWaitToken)), THREAD_UNINT, deadline);
++    if (__atomic_load_n(&gGmu.activityCount, __ATOMIC_SEQ_CST) != seenActivity || __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE))
++        clear_wait(current_thread(), THREAD_AWAKENED);
++    thread_block(THREAD_CONTINUE_NULL);
++    __atomic_store_n(&gDcvsNap, 0u, __ATOMIC_RELEASE);
++}
++
+ static void wakeupDcvsThread()
+ {
+     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gGmu.dcvsWaitToken)));
+@@ -1328,8 +1342,11 @@ static void gpuDcvsThread(void *, wait_result_t)
+     dcvsState.curOpp = cur;
+     dcvsState.idleSinceNs = startNs;
+ 
++    bool calm = false;
+     for (;;) {
+-        sleepDcvsSliceMs(10u); // P-2: 10 ms period aligned with 90 Hz (11.11 ms) frame budget
++        if (calm) napDcvs(lastAct);
++        else sleepDcvsSliceMs(10u); // P-2: 10 ms period aligned with 90 Hz (11.11 ms) frame budget
++        calm = false;
+ 
+         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
+         const bool isSlumbering = x1eGpuIsSlumbering();
+@@ -1568,6 +1585,8 @@ static void gpuDcvsThread(void *, wait_result_t)
+                 dcvsState.downCount = 0u;
+             }
+         }
++        calm = (lean & x1e_gpusaver::kNap) && !actDelta && !computeDelta && !ringBusy && !inputActive && rtLock == 0 && slumberMode <= 0 &&
++               idleDurationMs >= 200u && cur <= minOpp && want <= minOpp;
+         load.gpuPct = sampleBusyPct;
+         minBwIdx = x1e_gpusaver::memoryFloor(load, ddrFloor != 0, (lean & x1e_gpusaver::kMemory) != 0u);
+ 
+@@ -1625,7 +1644,7 @@ volatile int32_t gX1EGpuDcvsSwapOpp = 9;
+ volatile int32_t gX1EGpuAnimOpp = 10;
+ volatile int32_t gX1EGpuComputeBoost = 0;
+ volatile int32_t gX1EDdrBwFloor = 1;
+-volatile int32_t gMedionLean = x1e_gpusaver::kMemory | x1e_gpusaver::kCompute;     // debug.medion_lean
++volatile int32_t gMedionLean = x1e_gpusaver::kMemory | x1e_gpusaver::kCompute | x1e_gpusaver::kNap;     // debug.medion_lean
+ volatile int32_t gX1EGpuSlumberMode = 0;
+ volatile int32_t gX1EGpuSlumberMs = 500;
+ volatile int32_t gX1EGpuSleepClkGate = 1; // off until switched on
+@@ -2055,22 +2074,22 @@ void x1eGmuStartDcvs()
+ 
+ void x1eGmuNotifyActivity()
+ {
+-    __atomic_add_fetch(&gGmu.activityCount, 1ULL, __ATOMIC_RELAXED);
+-    if (x1eGpuIsSlumbering())
++    __atomic_add_fetch(&gGmu.activityCount, 1ULL, __ATOMIC_SEQ_CST);
++    if (x1eGpuIsSlumbering() || __atomic_load_n(&gDcvsNap, __ATOMIC_SEQ_CST))
+         wakeupDcvsThread();
+ }
+ 
+ void x1eGmuNotifySwap()
+ {
+-    __atomic_add_fetch(&gGmu.swapCount, 1ULL, __ATOMIC_RELAXED);
+-    if (x1eGpuIsSlumbering())
++    __atomic_add_fetch(&gGmu.swapCount, 1ULL, __ATOMIC_SEQ_CST);
++    if (x1eGpuIsSlumbering() || __atomic_load_n(&gDcvsNap, __ATOMIC_SEQ_CST))
+         wakeupDcvsThread();
+ }
+ 
+ void x1eGmuNotifyCompute()
+ {
+-    __atomic_add_fetch(&gGmu.computeCount, 1ULL, __ATOMIC_RELAXED);
+-    if (x1eGpuIsSlumbering())
++    __atomic_add_fetch(&gGmu.computeCount, 1ULL, __ATOMIC_SEQ_CST);
++    if (x1eGpuIsSlumbering() || __atomic_load_n(&gDcvsNap, __ATOMIC_SEQ_CST))
+         wakeupDcvsThread();
+ }
+ 
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
+index a0ea637..4f3aefb 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.h
+@@ -72,7 +72,7 @@ extern volatile int32_t gX1EGpuDcvsSwapOpp;
+ extern volatile int32_t gX1EGpuAnimOpp;
+ extern volatile int32_t gX1EGpuComputeBoost;
+ extern volatile int32_t gX1EDdrBwFloor;
+-extern volatile int32_t gMedionLean;        // on battery: bit 0 no top memory speed, bit 1 no "compute" clock for ordinary drawing
++extern volatile int32_t gMedionLean;        // on battery: bit 0 no top memory speed, bit 1 no "compute" clock for ordinary drawing, bit 2 clock thread naps when idle
+ extern volatile int32_t gX1EGpuSlumberMode;
+ extern volatile int32_t gX1EGpuSlumberMs;
+ extern volatile int32_t gX1EGpuSleepClkGate;
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index 0e4d1f4..54e6a25 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -1996,9 +1996,9 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ddr_bw_floor,
+                   "X1E M3/S1: independent MC0/SH0 DDR bandwidth floor voting (0=off, 1=on)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_lean,
+                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+-                  const_cast<int32_t *>(&gMedionLean), (0 << 16) | 3,
++                  const_cast<int32_t *>(&gMedionLean), (0 << 16) | 7,
+                   x1eGpuDcvsSysctl, "I",
+-                  "On battery: 1 no top memory speed for video or input, 2 no top graphics clock for ordinary drawing, 3 both");
++                  "On battery: 1 no top memory speed for video or input, 2 no top graphics clock for ordinary drawing, 4 fewer looks at an idle graphics unit");
+ 
+ static int x1eGpu2mPagesSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+diff --git a/tools/stage1-kc/native-gpu/X1EGpuSaver.h b/tools/stage1-kc/native-gpu/X1EGpuSaver.h
+index f8492d0..061c41e 100644
+--- a/tools/stage1-kc/native-gpu/X1EGpuSaver.h
++++ b/tools/stage1-kc/native-gpu/X1EGpuSaver.h
+@@ -6,7 +6,7 @@
+ #include <stdint.h>
+ 
+ namespace x1e_gpusaver {
+-static constexpr uint32_t kMemory = 1u, kCompute = 2u;      // debug.medion_lean
++static constexpr uint32_t kMemory = 1u, kCompute = 2u, kNap = 4u;      // debug.medion_lean
+ static constexpr uint32_t kTopBw = 8u;
+ 
+ struct Load {

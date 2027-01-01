@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] bt: the chip answers again after every sleep
+
+While the UART is off for the system sleep, the chip may say that it goes to sleep too, and nobody hears it. A command without
+the wake byte then never gets an answer. Now the chip counts as asleep after every sleep, and is started again if it stays silent.
+Host test: native-bt/test_bt_h4_ibs.c.
+---
+ tools/stage1-kc/native-bt/X1EBluetooth.cpp | 88 ++++++++++++++++------
+ tools/stage1-kc/native-bt/test_bt_h4_ibs.c | 55 ++++++++++++++
+ 2 files changed, 119 insertions(+), 24 deletions(-)
+ create mode 100644 tools/stage1-kc/native-bt/test_bt_h4_ibs.c
+
+diff --git a/tools/stage1-kc/native-bt/X1EBluetooth.cpp b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+index 0d157d3..5237015 100644
+--- a/tools/stage1-kc/native-bt/X1EBluetooth.cpp
++++ b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+@@ -147,6 +147,8 @@ struct BtState {
+     volatile uint32_t parkReq = 0u;
+     volatile uint32_t workerParked = 0u;
+     volatile uint32_t suspended = 0u;
++    volatile uint32_t cutOff = 0u;      // the system went to sleep in the middle of a transfer, or a restart of the chip failed
++    uint64_t askedMs = 0u;              // worker only: when we first sent something the chip has not answered, 0 = nothing open
+     volatile uint32_t clkGated = 0u;
+     volatile uint32_t vote2Sleep = 0u;
+     volatile uint32_t cbcrS6Sleep = 0u;
+@@ -595,6 +597,54 @@ void runB0Survey()
+     }
+ }
+ 
++// Switches the chip off and on and loads its firmware. The UART must run at 115200 baud.
++int bootChip()
++{
++    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 0);
++    IOSleep(100);
++
++    tlmmPinWrite(kGpioCts, (1u << 2) | 2u, -1); // bus-hold
++    tlmmPinWrite(kGpioRts, (1u << 2) | 0u, -1); // no-pull
++    tlmmPinWrite(kGpioTx,  (1u << 2) | 0u, -1); // no-pull
++    tlmmPinWrite(kGpioRx,  (1u << 2) | 3u, -1); // pull-up
++
++    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 1);
++    IOSleep(60);
++
++    x1e_geni_uart_flush_rx(&gBt.uart);
++    x1ebt_log("BT_EN raised, GENI_IOS=%#x, starting QCA boot (baud=%u, scan=%u)\n",
++              rd32(gBt.se6.va, X1E_GENI_IOS), gBt.targetBaud, gBt.runScan);
++
++    struct x1e_qca_bt_ops btops = {
++        nullptr, btUartWrite, btUartRead, btUartSetBaud, btUartSetFlow,
++        btUartFlushRx, btDelayMs, btNowMs, btGetFw, btAlloc, btFree, btlogC,
++        btRxTraceReset, btRxTraceDump
++    };
++    const int e = x1e_qca_bt_boot(&btops, gBt.targetBaud, gBt.localBdaddr, gBt.runScan != 0, &gBt.info);
++    gBt.lastError = e;
++    gBt.status = e ? -1 : 2;
++
++    return e;
++}
++
++// The chip has not answered for a while (or was cut off by the system sleep): start it again. bluetoothd then finds a fresh one.
++void restartChip(const char *why)
++{
++    const uint64_t t0 = btNowMs(nullptr);
++    x1e_geni_uart_set_rx_irq(&gBt.uart, false);
++    const struct x1e_geni_uart_io uio = gBt.uart.io;
++    int e = x1e_geni_uart_enable_clocks(&gBt.uart);
++    if (!e) e = x1e_geni_uart_init(&gBt.uart, &uio, gBt.qupHwVer, 115200u);
++    if (!e) e = bootChip();
++    x1e_geni_uart_flush_rx(&gBt.uart);
++    x1e_bt_h4_reset(&gBt.h4);
++    gBt.h4.peer_asleep = false;
++    gBt.hostPendingOff = gBt.hostPendingLen = 0u;
++    gBt.askedMs = 0u;
++    gBt.cutOff = e ? 1u : 0u;                 // failed: once more when bluetoothd opens the port again
++    x1ebt_log("chip started again (%s): result %d, %llu ms\n", why, e, static_cast<unsigned long long>(btNowMs(nullptr) - t0));
++}
++
+ void runB2Loop()
+ {
+     x1e_geni_uart_set_rx_irq(&gBt.uart, false);
+@@ -641,6 +691,10 @@ void runB2Loop()
+                 }
+                 thread_block(THREAD_CONTINUE_NULL);
+             }
++            // While the UART was off the chip may have said that it goes to sleep (IBS 0xFE), and nobody heard it. Sending to it
++            // without the wake byte gets no answer, ever. So take it as asleep: a wake byte too many does no harm.
++            gBt.h4.peer_asleep = true;
++            gBt.askedMs = 0u;
+             __atomic_store_n(&gBt.workerParked, 0u, __ATOMIC_RELEASE);
+             continue;
+         }
+@@ -659,6 +713,10 @@ void runB2Loop()
+         uint32_t openGen = x1e_bt_tty_open_gen();
+         if (openGen != gBt.lastOpenGen) {
+             gBt.lastOpenGen = openGen;
++            if (__atomic_load_n(&gBt.cutOff, __ATOMIC_ACQUIRE) != 0u)
++                restartChip("cut off by sleep");
++            else if (gBt.askedMs != 0u && btNowMs(nullptr) - gBt.askedMs > 3000u)
++                restartChip("no answer");
+             gBt.hostPendingOff = 0;
+             gBt.hostPendingLen = 0;
+             x1e_bt_h4_reset(&gBt.h4);
+@@ -678,6 +736,7 @@ void runB2Loop()
+             if (!got)
+                 break;
+             didWork = true;
++            gBt.askedMs = 0u;
+             x1e_bt_h4_feed_rx(&gBt.h4, rxChunk, got);
+         }
+ 
+@@ -688,6 +747,7 @@ void runB2Loop()
+                 break;
+             didWork = true;
+             x1e_bt_h4_feed_tx(&gBt.h4, txChunk, n);
++            if (gBt.askedMs == 0u) gBt.askedMs = btNowMs(nullptr);
+         }
+ 
+         const uint32_t pollMs = x1e_bt_tty_is_open() ? x1e_bt_h4_poll(&gBt.h4) : 0u;
+@@ -796,29 +856,7 @@ void workerThread(void *, wait_result_t)
+     }
+ 
+     (void)initAddon();
+-    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 0);
+-    IOSleep(100);
+-
+-    tlmmPinWrite(kGpioCts, (1u << 2) | 2u, -1); // bus-hold
+-    tlmmPinWrite(kGpioRts, (1u << 2) | 0u, -1); // no-pull
+-    tlmmPinWrite(kGpioTx,  (1u << 2) | 0u, -1); // no-pull
+-    tlmmPinWrite(kGpioRx,  (1u << 2) | 3u, -1); // pull-up
+-
+-    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 1);
+-    IOSleep(60);
+-
+-    x1e_geni_uart_flush_rx(&gBt.uart);
+-    x1ebt_log("BT_EN raised, GENI_IOS=%#x, starting QCA boot (baud=%u, scan=%u)\n",
+-              rd32(gBt.se6.va, X1E_GENI_IOS), gBt.targetBaud, gBt.runScan);
+-
+-    struct x1e_qca_bt_ops btops = {
+-        nullptr, btUartWrite, btUartRead, btUartSetBaud, btUartSetFlow,
+-        btUartFlushRx, btDelayMs, btNowMs, btGetFw, btAlloc, btFree, btlogC,
+-        btRxTraceReset, btRxTraceDump
+-    };
+-    e = x1e_qca_bt_boot(&btops, gBt.targetBaud, gBt.localBdaddr, gBt.runScan != 0, &gBt.info);
+-    gBt.lastError = e;
+-    gBt.status = e ? -1 : 2;
++    e = bootChip();
+ 
+     x1ebt_log("B1 result=%d hci_ver=%u lmp_ver=%u mfg=%#x bdaddr=%02x:%02x:%02x:%02x:%02x:%02x le_reports=%u unique=%u\n",
+               e, gBt.info.hci_version, gBt.info.lmp_version, gBt.info.manufacturer,
+@@ -1115,11 +1153,13 @@ public:
+             __atomic_store_n(&gBt.parkReq, 1u, __ATOMIC_RELEASE);
+             if (!__atomic_exchange_n(&gBt.workerPending, 1u, __ATOMIC_ACQ_REL))
+                 thread_wakeup(reinterpret_cast<event_t>(&gBt.workerPending));
+-            for (uint32_t w = 0u; w < 300u; w += 5u) {
++            for (uint32_t w = 0u; w < 1500u; w += 5u) {      // one write to the chip may take a second
+                 if (__atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) != 0u)
+                     break;
+                 IOSleep(5);
+             }
++            if (__atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) == 0u)
++                __atomic_store_n(&gBt.cutOff, 1u, __ATOMIC_RELEASE);
+             if (gBt.irqAttached) {
+                 (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
+             }
+diff --git a/tools/stage1-kc/native-bt/test_bt_h4_ibs.c b/tools/stage1-kc/native-bt/test_bt_h4_ibs.c
+new file mode 100644
+index 0000000..92073b3
+--- /dev/null
++++ b/tools/stage1-kc/native-bt/test_bt_h4_ibs.c
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// Host test: the chip goes to sleep (IBS) while the UART is off for the system sleep, so its 0xFE is lost. A command sent without
++// the wake byte is never answered, a reopened port does not help; with peer_asleep set at wake it is answered at once.
++//   clang -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -Itools/stage1-kc/native-bt \
++//     tools/stage1-kc/native-bt/test_bt_h4_ibs.c tools/stage1-kc/native-bt/X1EBtH4.c -o /tmp/test_bt_h4_ibs && /tmp/test_bt_h4_ibs
++
++#include "X1EBtH4.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #cond); exit(1); } } while (0)
++
++struct chip { struct x1e_bt_h4 *h4; bool asleep; int answer, answers, wakes; };
++
++static int to_chip(void *ctx, const uint8_t *d, size_t len)
++{
++    struct chip *c = ctx;
++    if (len == 1u) { if (d[0] == 0xFDu) { c->asleep = false; c->wakes++; } return 0; }
++    if (!c->asleep && d[0] == 0x01u) c->answer++;
++    return 0;
++}
++static int to_host(void *ctx, const uint8_t *d, size_t len) { struct chip *c = ctx; if (len >= 7u && d[1] == 0x0eu) c->answers++; return 0; }
++
++static bool ask(struct chip *c)                       // HCI_Reset
++{
++    static const uint8_t reset[4] = { 0x01, 0x03, 0x0c, 0x00 }, done[7] = { 0x04, 0x0e, 4, 1, 0x03, 0x0c, 0 };
++    c->answer = c->answers = 0;
++    x1e_bt_h4_feed_tx(c->h4, reset, sizeof(reset));
++    for (; c->answer > 0; c->answer--) x1e_bt_h4_feed_rx(c->h4, done, sizeof(done));
++    return c->answers == 1;
++}
++
++int main(void)
++{
++    static struct x1e_bt_h4 h4;
++    struct chip c = { .h4 = &h4 };
++    const struct x1e_bt_h4_ops ops = { .ctx = &c, .emit_to_uart = to_chip, .emit_to_host = to_host };
++    const uint8_t sleeps = 0xFEu;
++    x1e_bt_h4_init(&h4, &ops, true, true, true);
++    CHECK(ask(&c) && c.wakes == 0);
++    c.asleep = true; x1e_bt_h4_feed_rx(&h4, &sleeps, 1u);          // heard
++    CHECK(ask(&c) && c.wakes == 1);
++    c.asleep = true;                                               // not heard: the failure of 1 January
++    CHECK(!ask(&c));
++    x1e_bt_h4_reset(&h4);
++    CHECK(!ask(&c));
++    x1e_bt_h4_reset(&h4); h4.peer_asleep = true;                   // what the worker does after a system sleep
++    CHECK(ask(&c) && c.wakes == 2);
++    h4.peer_asleep = true;                                         // chip awake all the time: no harm
++    CHECK(ask(&c) && c.wakes == 3);
++    printf("ibs: 7 checks passed\n");
++    return 0;
++}

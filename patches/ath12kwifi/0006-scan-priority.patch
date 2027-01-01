@@ -1,0 +1,21 @@
+wifi: tell the firmware the scan priority
+
+Snapdragon-Hackintosh 05d2b4f by Tinnci. No switch.
+---
+
+--- a/out/ath12k-src/wmi.c
++++ b/out/ath12k-src/wmi.c
+@@ -2658,10 +2658,12 @@
+ 	cmd->scan_id = cpu_to_le32(arg->scan_id);
+ 	cmd->scan_req_id = cpu_to_le32(arg->scan_req_id);
+ 	cmd->vdev_id = cpu_to_le32(arg->vdev_id);
+-	if (ar->state_11d == ATH12K_11D_PREPARING)
++	/* The priority never reached the firmware, and its own 11d scan then held short scans up for about 7 s. */
++	if (ar->state_11d != ATH12K_11D_IDLE)
+ 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
+ 	else
+ 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
++	cmd->scan_priority = cpu_to_le32(arg->scan_priority);
+ 	cmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);
+ 
+ 	ath12k_wmi_copy_scan_event_cntrl_flags(cmd, arg);

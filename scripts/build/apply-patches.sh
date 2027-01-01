@@ -24,12 +24,15 @@ series() { # folder, patches that build on each other: only what comes after the
   local d=$1 i n=0; shift; local a=("$@"); for ((i=${#a[@]}; i>0; i--)); do if there "$d" "${a[i-1]}"; then n=$i; break; fi; done
   [ $n = 0 ] || echo "  up to $(basename "${a[n-1]}"): already applied"; for ((i=n; i<${#a[@]}; i++)); do outer "$d" "${a[i]}"; done; }
 B=$SH/build; K3=$KIT/patches/kernel/0003-xnu-light-and-deep-sleep.patch; K5=$KIT/patches/kernel/0005-xnu-supplies-off-in-deep-sleep.patch
-there "$B/xnu-x1e" "$K5" || there "$B/xnu-x1e" "$K3" || outer "$B/xnu-x1e" "$KIT/patches/kernel/0001-xnu-core-and-cluster-idle.patch"
+KN=("$K3" "$K5" "$KIT"/patches/kernel/000[6-9]-*.patch); first=1      # 0001 is inside 0003; once one of the later ones is there, it no longer matches
+for p in "${KN[@]}"; do if there "$B/xnu-x1e" "$p"; then first=; fi; done
+[ -z "$first" ] || outer "$B/xnu-x1e" "$KIT/patches/kernel/0001-xnu-core-and-cluster-idle.patch"
 outer "$B/xnu-x1e" "$KIT/patches/kernel/0002-platform-hardware-clock.patch"
 outer "$B/xnu-x1e" "$KIT/patches/kernel/0004-xnu-nullfs.patch"
 series "$B/ath12k/src" "$KIT"/patches/ath12kwifi/*.patch
-outer "$DVM" "$KIT/patches/macos-droidvm/0001-kc-build-best-fit-data-segments.patch"
-rm -f "$B/ath12k/obj/src_nw_mainline.o" "$B/ath12k/obj/src_nw_wifi.o" "$B/ath12k/obj/ath12k_mac.o"      # the object cache does not notice changed sources
+series "$DVM" "$KIT"/patches/macos-droidvm/*.patch
+rm -f "$B/ath12k/obj/src_nw_mainline.o" "$B/ath12k/obj/src_nw_wifi.o" "$B/ath12k/obj/ath12k_mac.o" "$B/ath12k/obj/ath12k_wmi.o" "$B/ath12k/obj/ath12k_wifi7_dp_rx.o" \
+  "$B"/ath12k/obj/src_nw_awdl_bridge.o* "$B"/ath12k/obj/*lx_rt.o*      # the object cache does not notice changed sources
 for f in "$B"/xnu-x1e/platform/ArmCpu/ArmCpu.cpp "$B"/xnu-x1e/26C60/platform/ArmCpu/ArmCpu.cpp; do
   [ ! -f "$f" ] || python3 "$KIT/scripts/build/fix-armcpu-irq-order.py" "$f"; done
-series "$B/xnu-x1e" "$K3" "$K5"      # last: it expects the fixed ArmCpu.cpp
+series "$B/xnu-x1e" "${KN[@]}"      # last: it expects the fixed ArmCpu.cpp

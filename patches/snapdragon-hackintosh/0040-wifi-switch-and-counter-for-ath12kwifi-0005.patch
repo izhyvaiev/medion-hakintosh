@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] wifi: switch and counter for ath12kwifi/0005
+
+debug.medion_wifi_group (0/1) and debug.medion_wifi_group_count. Needs ath12kwifi/0005.
+---
+ tools/stage1-kc/native-wifi/X1EWifi.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index 7ef1e85..a3a5df7 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -1589,6 +1589,12 @@ int addonFileSysctl(struct sysctl_oid *, void *arg1, int, struct sysctl_req *req
+         return ENOENT;
+     return SYSCTL_OUT(req, data, size);
+ }
++// Broadcasts that the access point held back while the radio dozed (Ath12kWifi, PR 27): switch and number of frames rescued.
++extern "C" unsigned nw_group_peer_fix, nw_group_peer_count;
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_wifi_group, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &nw_group_peer_fix, 0, sysctl_handle_int, "I",
++                  "accept held back broadcast frames whose station number is missing (0/1)");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_wifi_group_count, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &nw_group_peer_count, 0, sysctl_handle_int, "I",
++                  "held back broadcast frames accepted that way");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_install, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                   (void *)"x1e-wifi-install.sh", 0, addonFileSysctl, "", "X1E W5: install script for the Wi-Fi supplicant");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_supplicant, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -1803,6 +1809,8 @@ void bsdServicesStart()
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_supplicant);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
++    sysctl_register_oid(&sysctl__debug_medion_wifi_group);
++    sysctl_register_oid(&sysctl__debug_medion_wifi_group_count);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_m3_sleep);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_bme_sleep);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_d3_sleep);

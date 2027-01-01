@@ -1,0 +1,952 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] wifi: scan results, current network and link quality for
+ macOS
+
+From Snapdragon-Hackintosh eaa3489 (sqlsec), 49680ce (Felix F Xu), 076472c (Dr_Black)
+and d5b284a (zer0yu). Medion: switch debug.medion_wifi_extra (1 scan result events, 2 current network from the link, 4 wider first search,
+8 link quality), and no network names or access point addresses in the log any more, only their lengths.
+---
+ .../stage1-kc/native-display/X1EEthernet.cpp  |  37 +++
+ .../stage1-kc/native-wifi/WifiJoinCoverage.h  |  53 ++++
+ .../native-wifi/WifiScanCacheNotify.h         |  82 ++++++
+ tools/stage1-kc/native-wifi/X1EApple80211.cpp | 244 ++++++++++++++++--
+ tools/stage1-kc/native-wifi/X1EWifi.cpp       |  15 +-
+ tools/stage1-kc/native-wifi/X1EWifiEthernet.h |   1 +
+ tools/stage1-kc/native-wifi/X1EWifiQuality.h  |  14 +
+ .../native-wifi/test_wifi_join_coverage.cpp   |  68 +++++
+ .../native-wifi/test_wifi_quality.cpp         |  28 ++
+ .../test_wifi_scan_cache_notify.cpp           | 104 ++++++++
+ 10 files changed, 622 insertions(+), 24 deletions(-)
+ create mode 100644 tools/stage1-kc/native-wifi/WifiJoinCoverage.h
+ create mode 100644 tools/stage1-kc/native-wifi/WifiScanCacheNotify.h
+ create mode 100644 tools/stage1-kc/native-wifi/X1EWifiQuality.h
+ create mode 100644 tools/stage1-kc/native-wifi/test_wifi_join_coverage.cpp
+ create mode 100644 tools/stage1-kc/native-wifi/test_wifi_quality.cpp
+ create mode 100644 tools/stage1-kc/native-wifi/test_wifi_scan_cache_notify.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1EEthernet.cpp b/tools/stage1-kc/native-display/X1EEthernet.cpp
+index 2366727..baf6441 100644
+--- a/tools/stage1-kc/native-display/X1EEthernet.cpp
++++ b/tools/stage1-kc/native-display/X1EEthernet.cpp
+@@ -51,8 +51,12 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include "../native-wifi/X1EWifiEthernet.h"
++#include "../native-wifi/X1EWifiQuality.h"
+ #include "../native-wifi/WifiAwdlIoucRing.h"
+ 
++// kpi_interface.h's KERNEL_PRIVATE setter (Private.exports; com.apple.kpi.private is already a dependency).
++extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
++
+ namespace {
+ constexpr UInt64 kLinkSpeed = 1000 * 1000000ULL;
+ constexpr uint32_t kSubfamilyWifi = 3; // IFNET_SUBFAMILY_WIFI (bsd/net/kpi_interface.h, private)
+@@ -580,6 +584,8 @@ class X1EEthernet : public IOEthernetController {
+     static void wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader);
+     static void wifiInputFlush();
+     static void wifiLink(int up);
++    static void wifiQuality(bool stationUp, int dbm);
++    static IOReturn gatedQuality(OSObject *owner, void *sample, void *, void *, void *);
+     static void wifiAddress(const uint8_t mac[6]);
+     static void awdlLink(int up);
+     static ifnet_t awdlIfnet(void);
+@@ -900,6 +906,36 @@ IOReturn X1EEthernet::gatedLink(OSObject *owner, void *up, void *, void *, void
+     return kIOReturnSuccess;
+ }
+ 
++namespace {
++struct X1EWifiSample {
++    bool stationUp;
++    int dbm;
++};
++}
++
++// An active IONetwork link and an Apple80211 RSSI event do not publish
++// State:/Network/Interface/en0/LinkQuality. XNU sends the corresponding
++// KEV_DL notification on a changed metric and coalesces identical reports.
++IOReturn X1EEthernet::gatedQuality(OSObject *owner, void *sample, void *, void *, void *)
++{
++    auto *self = static_cast<X1EEthernet *>(owner);
++    const auto &s = *static_cast<const X1EWifiSample *>(sample);
++    ifnet_t ifp = self->bsdIfnet();
++    if (!ifp || self->fIsAwdl || !gWifiAttached)
++        return kIOReturnNotReady;
++    const int quality = x1eWifiQuality(self->fEnabled, gWifiLink, s.stationUp, s.dbm);
++    if (ifnet_set_link_quality(ifp, quality) != 0)
++        return kIOReturnNotReady;
++    return kIOReturnSuccess;
++}
++
++void X1EEthernet::wifiQuality(bool stationUp, int dbm)
++{
++    X1EWifiSample s{stationUp, dbm};
++    if (gEth && gEth->getCommandGate())
++        gEth->getCommandGate()->runAction(gatedQuality, &s);
++}
++
+ void X1EEthernet::wifiLink(int up)
+ {
+     gWifiLink = up != 0;
+@@ -985,6 +1021,7 @@ IOReturn X1EEthernet::callPlatformFunction(const OSSymbol *name, bool waitForFun
+         ops->inputFlush = wifiInputFlush;
+         ops->link = wifiLink;
+         ops->address = wifiAddress;
++        ops->quality = wifiQuality;
+         gWifiRequest = ops->request;
+         gWifiKernelRequest = ops->kernelRequest;
+         gWifiOutput = ops->output;
+diff --git a/tools/stage1-kc/native-wifi/WifiJoinCoverage.h b/tools/stage1-kc/native-wifi/WifiJoinCoverage.h
+new file mode 100644
+index 0000000..8866560
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/WifiJoinCoverage.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++// A known network can move to another primary channel after a router restart.
++// Keep requested channels last, with fresh timestamps. Only extend an idle, unassociated short
++// multi-network scan. Use the current regulatory snapshot, never an invented
++// list of available channels. No extra scan or changes to the connected path.
++static inline bool joinCoverageEligible(bool multiple, unsigned type, bool idle, unsigned coexistence,
++    bool busy, unsigned count, bool alreadyCovered)
++{
++    return multiple && type == 1u && idle && !coexistence && !busy && !alreadyCovered && count && count <= 8u;
++}
++template <class Channel, size_t Size>
++static inline uint32_t joinCoverage(
++    uint32_t (&mhz)[Size], uint32_t count, const Channel* channels, int n, uint32_t excludedFlags)
++{
++    if (!channels || n <= 0 || !count || count > 8u || count >= Size)
++        return count;
++    // NO_IR forbids initiating radiation, not listening. Pass only center
++    // frequencies to the same regulatory-aware scan path as the OS. Never
++    // clear a channel flag or synthesize an active probe on a passive channel.
++    const uint32_t before = count;
++    for (int i = 0; i < n && count < Size && count - before < 9u; ++i) {
++        const auto& ch = channels[i];
++        const uint32_t f = ch.freq_mhz;
++        // Bound join latency. Cover the two common non-DFS 5 GHz blocks.
++        const bool low = f >= 5180u && f <= 5240u && (f - 5180u) % 20u == 0;
++        const bool high = f >= 5745u && f <= 5825u && (f - 5745u) % 20u == 0;
++        if ((!low && !high) || (ch.flags & excludedFlags))
++            continue;
++        bool seen = false;
++        for (uint32_t j = 0; j < count; ++j)
++            if (mhz[j] == f) {
++                seen = true;
++                break;
++            }
++        if (!seen)
++            mhz[count++] = f;
++    }
++    // Preserve the order in each group without enlarging the kernel stack.
++    // With no change, leave the original request byte-for-byte intact.
++    if (count > before) {
++        for (unsigned i = before; i < count; ++i) {
++            const uint32_t channel = mhz[i];
++            for (unsigned j = i; j > i - before; --j)
++                mhz[j] = mhz[j - 1u];
++            mhz[i - before] = channel;
++        }
++    }
++    return count;
++}
+diff --git a/tools/stage1-kc/native-wifi/WifiScanCacheNotify.h b/tools/stage1-kc/native-wifi/WifiScanCacheNotify.h
+new file mode 100644
+index 0000000..8170fa3
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/WifiScanCacheNotify.h
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// WifiScanCacheNotify: host-testable policy for posting APPLE80211_M_SCAN_CACHE_UPDATED (15 / 0x0f)
++// after scan completion so CoreWiFi (CWFEventTypeScanCacheUpdated) and legacy CoreWLAN clients such
++// as locationd (CWScanCacheDidUpdateNotification) consume newly scanned networks.
++//
++// Delay rationale: after kEvScanDone (10) fires, airportd fetches each kScanResult record and
++// commits it to its daemon scan cache (~1-3 ms). Waiting 50 ms ensures cachedTrimmedScanResults
++// observes the committed batch and coalesces back-to-back scan completions into one notification.
++#ifndef X1E_WIFI_SCAN_CACHE_NOTIFY_H
++#define X1E_WIFI_SCAN_CACHE_NOTIFY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define X1E_A80211_EV_SCAN_CACHE_UPDATED 15u
++#define X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS 50u
++
++struct x1e_wifi_scan_cache_notify_state {
++    bool pending;
++    uint64_t fire_at_ms;
++    uint64_t scheduled_count;
++    uint64_t coalesced_count;
++    uint64_t cancelled_count;
++    uint64_t emitted_count;
++};
++
++static inline void x1e_wifi_scan_cache_notify_init(struct x1e_wifi_scan_cache_notify_state *st)
++{
++    st->pending = false;
++    st->fire_at_ms = 0;
++    st->scheduled_count = 0;
++    st->coalesced_count = 0;
++    st->cancelled_count = 0;
++    st->emitted_count = 0;
++}
++
++// Decide whether to arm/re-arm the delayed APPLE80211_M_SCAN_CACHE_UPDATED notification.
++// Synchronous cached reads (kScanTypeCached) never schedule a notification to avoid feedback loops.
++static inline bool x1e_wifi_scan_cache_notify_on_scan_done(struct x1e_wifi_scan_cache_notify_state *st,
++                                                           bool power_on,
++                                                           bool is_cached_sync_read,
++                                                           uint64_t now_ms,
++                                                           uint32_t *out_delay_ms)
++{
++    if (!power_on || is_cached_sync_read)
++        return false;
++    if (st->pending && now_ms < st->fire_at_ms)
++        st->coalesced_count++;
++    else
++        st->scheduled_count++;
++    st->pending = true;
++    st->fire_at_ms = now_ms + X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
++    if (out_delay_ms)
++        *out_delay_ms = X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
++    return true;
++}
++
++// Cancel any pending notification when the radio powers down.
++static inline bool x1e_wifi_scan_cache_notify_on_power_off(struct x1e_wifi_scan_cache_notify_state *st)
++{
++    if (!st->pending)
++        return false;
++    st->pending = false;
++    st->fire_at_ms = 0;
++    st->cancelled_count++;
++    return true;
++}
++
++// Consume a fired timer callback; re-check power_on so a race with power-off emits nothing.
++static inline bool x1e_wifi_scan_cache_notify_on_fire(struct x1e_wifi_scan_cache_notify_state *st,
++                                                      bool power_on)
++{
++    st->pending = false;
++    st->fire_at_ms = 0;
++    if (!power_on)
++        return false;
++    st->emitted_count++;
++    return true;
++}
++
++#endif
+diff --git a/tools/stage1-kc/native-wifi/X1EApple80211.cpp b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+index c2d3f02..2303885 100644
+--- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
++++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+@@ -39,7 +39,9 @@ extern "C" {
+ }
+ #include "WifiScan.h"
+ #include "WifiScanResult.h"
++#include "WifiJoinCoverage.h"
+ #include "WifiScanPolicy.h"
++#include "WifiScanCacheNotify.h"
+ #include "X1EApple80211Power.h"
+ #include "X1EWifiEthernet.h"
+ #include "X1EWifiAwdl.h"
+@@ -75,7 +77,7 @@ enum {
+ };
+ enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
+ enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
+-       kEvDriverAvailable = 55 };
++       kEvScanCacheUpdated = X1E_A80211_EV_SCAN_CACHE_UPDATED, kEvDriverAvailable = 55 };
+ enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
+ 
+ // The association-done event: ten 52-byte AP records, then the result at 0x214 and its validity at 0x218.
+@@ -131,6 +133,39 @@ uint32_t gAuthUpper;             // upper auth selector of the active/pending jo
+ bool gUsedPassphrase;            // true when the active/pending join used cipher 10 (passphrase)
+ int gAssocResult = kAssocPending;
+ 
++// debug.medion_wifi_extra: 1 tell macOS that the scan results changed, 2 current network from the link when the driver's list lacks it,
++// 4 more 5 GHz channels in the first search for a known network, 8 link quality for macOS (X1EWifi.cpp)
++extern "C" { uint32_t x1e_wifi_extra = 15u; }
++bool extra(uint32_t bit) { return (__atomic_load_n(&x1e_wifi_extra, __ATOMIC_RELAXED) & bit) != 0u; }
++
++// The current link's SSID/BSSID as seen by airportd. The Ath12kWifi status is the primary source; these
++// values are kept from the join request and refreshed on link-up so kSsid, kBssid and kCurrentNetwork
++// still answer while the module snapshot or the scan cache has not caught up.
++uint8_t gLinkSsid[32];
++uint8_t gLinkSsidLen;
++uint8_t gLinkBssid[6];
++bool bssid_valid(const uint8_t bssid[6])
++{
++    return (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0;
++}
++void forget_link_identity()
++{
++    gLinkSsidLen = 0;
++    memset(gLinkSsid, 0, sizeof gLinkSsid);
++    memset(gLinkBssid, 0, sizeof gLinkBssid);
++}
++void remember_link_identity(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *bssid)
++{
++    if (ssid && ssid_len && ssid_len <= sizeof gLinkSsid) {
++        gLinkSsidLen = ssid_len;
++        memset(gLinkSsid, 0, sizeof gLinkSsid);
++        memcpy(gLinkSsid, ssid, ssid_len);
++    }
++    if (bssid && bssid_valid(bssid)) {
++        memcpy(gLinkBssid, bssid, 6);
++    }
++}
++
+ constexpr uint32_t kCardCapsBytes = 23;
+ constexpr uint32_t kAuthUpperWpa2Psk = 0x10;
+ constexpr uint32_t kAuthUpperWpa3Sae = 0x1000;
+@@ -149,9 +184,15 @@ bool gAssocModern;
+ bool gJoinPending;
+ bool gDriverAvailablePosted;
+ unsigned gScanCursor, gScanning, gResultsShown;
++// An unrelated background scan can populate the cache without the known
++// network. Track the initial multi-network attempt, not the BSS count.
++static unsigned gJoinCoverageDone;
+ sheng_wifi_air gAir;
+ uint64_t gLinkUpMs;
+ thread_call_t gCachedScan;
++thread_call_t gScanCacheEv;
++IOSimpleLock *gScanCacheLock;
++x1e_wifi_scan_cache_notify_state gScanCacheNotify;
+ uint32_t gLogged[256 / 32];
+ unsigned gRequests;
+ 
+@@ -238,18 +279,21 @@ int post_event(uint32_t code, const void *payload, size_t length)
+     msg.dv[1].data_length = static_cast<uint32_t>(length);
+     msg.dv[1].data_ptr = const_cast<void *>(payload);
+     const int error = x1e_kev_post(&msg);
+-    if (code != kEvScanDone || error)
++    if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error)
+         log("a80211: event %u (%u bytes) -> %d\n", code, static_cast<unsigned>(length), error);
+     return error;
+ }
+ void post_link(bool up)
+ {
++    if (up)
++        __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
+     gLinkUpMs = up ? continuous_ms() : 0;
+     x1e_wifi_en0_link(up);   // X1EEthernet: the family posts the BSD link events and sets the interface flags
+ }
+ void post_link_down(bool involuntary, int reason)
+ {
+     post_link(false);
++    forget_link_identity();
+     link_event ev{};
+     ev.down = 1;
+     ev.involuntary = involuntary;
+@@ -319,6 +363,9 @@ int drain_leave()
+     log("a80211: leave did not drain within 2000 ms\n");
+     return ETIMEDOUT;
+ }
++bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out);
++bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out);
++
+ void visible_status(nw_wifi_status &st)
+ {
+     nw_wifi_status_get(&st);
+@@ -329,7 +376,86 @@ void visible_status(nw_wifi_status &st)
+         memset(st.bssid, 0, sizeof st.bssid);
+         st.freq_mhz = 0;
+         st.signal_dbm = 0;
++        return;
++    }
++    if (st.state >= NW_STA_ASSOC && extra(2u)) {
++        if (!st.ssid_len && gLinkSsidLen) {
++            st.ssid_len = gLinkSsidLen;
++            memcpy(st.ssid, gLinkSsid, gLinkSsidLen);
++        }
++        if (!bssid_valid(st.bssid)) {
++            if (bssid_valid(gLinkBssid)) {
++                memcpy(st.bssid, gLinkBssid, 6);
++            } else if (st.ssid_len) {
++                nw_bss_info b;
++                if (find_bss_by_ssid(st.ssid, st.ssid_len, b))
++                    memcpy(st.bssid, b.bssid, 6);
++            }
++        }
++        nw_bss_info b;
++        if (bssid_valid(st.bssid) && find_bss_by_bssid(st.bssid, b)) {
++            if (!st.ssid_len && b.ssid_len) {
++                st.ssid_len = b.ssid_len;
++                memcpy(st.ssid, b.ssid, b.ssid_len);
++            }
++            if (!st.freq_mhz)
++                st.freq_mhz = b.freq_mhz;
++            if (!st.signal_dbm)
++                st.signal_dbm = b.signal_dbm;
++        }
++    }
++}
++
++void scan_cache_updated_cb(thread_call_param_t, thread_call_param_t)
++{
++    bool emit = false;
++    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
++    if (gScanCacheLock) {
++        IOSimpleLockLock(gScanCacheLock);
++        emit = x1e_wifi_scan_cache_notify_on_fire(&gScanCacheNotify, power_on);
++        IOSimpleLockUnlock(gScanCacheLock);
++    } else {
++        emit = power_on;
+     }
++    if (emit)
++        post_event(kEvScanCacheUpdated, nullptr, 0);
++}
++
++void schedule_scan_cache_updated()
++{
++    if (!gScanCacheEv || !extra(1u))
++        return;
++    uint32_t delay_ms = 0;
++    bool arm = false;
++    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
++    const uint64_t now = continuous_ms();
++    if (gScanCacheLock) {
++        IOSimpleLockLock(gScanCacheLock);
++        arm = x1e_wifi_scan_cache_notify_on_scan_done(&gScanCacheNotify, power_on, false, now, &delay_ms);
++        IOSimpleLockUnlock(gScanCacheLock);
++    } else if (power_on) {
++        arm = true;
++        delay_ms = X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
++    }
++    if (arm) {
++        uint64_t at;
++        clock_interval_to_deadline(delay_ms, kMillisecondScale, &at);
++        thread_call_enter_delayed(gScanCacheEv, at);
++    }
++}
++
++void cancel_scan_cache_updated()
++{
++    bool cancel = false;
++    if (gScanCacheLock) {
++        IOSimpleLockLock(gScanCacheLock);
++        cancel = x1e_wifi_scan_cache_notify_on_power_off(&gScanCacheNotify);
++        IOSimpleLockUnlock(gScanCacheLock);
++    } else {
++        cancel = true;
++    }
++    if (cancel && gScanCacheEv)
++        thread_call_cancel(gScanCacheEv);
+ }
+ 
+ void cached_scan_done(thread_call_param_t, thread_call_param_t)
+@@ -337,6 +463,7 @@ void cached_scan_done(thread_call_param_t, thread_call_param_t)
+     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+     gScanCursor = 0;
+     post_event(kEvScanDone, nullptr, 0);
++    schedule_scan_cache_updated();
+ }
+ 
+ // ---- Apple80211 structures
+@@ -442,6 +569,25 @@ bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out)
+     return false;
+ }
+ 
++bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out)
++{
++    bool found = false;
++    int best = -200;
++    if (!ssid || !len || len > 32)
++        return false;
++    for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
++        nw_bss_info b;
++        if (nw_wifi_bss_get(i, &b) || b.ssid_len != len || memcmp(b.ssid, ssid, len))
++            continue;
++        if (!found || b.signal_dbm > best) {
++            out = b;
++            best = b.signal_dbm;
++            found = true;
++        }
++    }
++    return found;
++}
++
+ void fill_channel(channel &c, uint32_t mhz, uint32_t width_flag = kChanWidth20, uint32_t extra_flags = 0)
+ {
+     c.version = 1;
+@@ -742,8 +888,7 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
+     {
+         static unsigned said;
+         if (said++ < 16 || ssidLength)
+-            log("a80211: scan request %d: type %u, ssid \"%.*s\", %u channels, %d networks held\n", type, scanType,
+-                ssid && ssidLength <= 32 ? static_cast<int>(ssidLength) : 0, ssid ? reinterpret_cast<const char *>(ssid) : "",
++            log("a80211: scan request %d: type %u, ssid length %u, %u channels, %d networks held\n", type, scanType, static_cast<unsigned>(ssidLength),
+                 frequencies, nw_wifi_bss_count());
+     }
+     // A cached scan must return the held results immediately even when the cache is
+@@ -805,6 +950,17 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
+             }
+         }
+     }
++    const bool cover = extra(4u) && hw_chans && joinCoverageEligible(type == kScanReqMultiple, scanType,
++            link == ShengWifiLinkNone, awdlCoex,
++            __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0, frequencies,
++            __atomic_load_n(&gJoinCoverageDone, __ATOMIC_ACQUIRE) != 0);
++    bool checkedChannels = false;
++    if (cover) {
++        const int n = nw_wifi_channels_get(hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
++        checkedChannels = n > 0;
++        frequencies = joinCoverage(mhz, frequencies, hw_chans, n,
++                                   NW_CHAN_DISABLED | NW_CHAN_NO_20MHZ | NW_CHAN_RADAR);
++    }
+     const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
+     gScanning = 1;
+     gScanCursor = 0;
+@@ -817,6 +973,8 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
+         return ENETDOWN;
+     }
+     if (!merged) {
++        if (checkedChannels)
++            __atomic_store_n(&gJoinCoverageDone, 1u, __ATOMIC_RELEASE);
+         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+         if (link == ShengWifiLinkNone)
+             __atomic_store_n(&gLastUnassocAirScanMs, now, __ATOMIC_RELAXED);
+@@ -833,8 +991,8 @@ int associate(apple80211req &rq)
+     int error = copy_association(rq, a, auth_lower, auth_upper);
+     if (error)
+         return error;
+-    log("a80211: join request: layout %u, ssid \"%.*s\", auth %#x/%#x, key length %u, cipher %u, flags %#x\n", rq.req_len,
+-        static_cast<int>(a.ssid_length <= 32 ? a.ssid_length : 32), reinterpret_cast<const char *>(a.ssid),
++    log("a80211: join request: layout %u, ssid length %u, auth %#x/%#x, key length %u, cipher %u, flags %#x\n", rq.req_len,
++        a.ssid_length,
+         auth_lower, auth_upper, a.key_length, a.key_cipher, a.key_flags);
+     if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64)
+         return EINVAL;
+@@ -874,6 +1032,12 @@ int associate(apple80211req &rq)
+     gAssocModern = rq.req_len == sizeof(assoc_request27);
+     gLinkSuppressed = false;
+     gBoardJoin = false;
++    remember_link_identity(a.ssid, static_cast<uint8_t>(a.ssid_length), hasBssid ? a.bssid : nullptr);
++    if (!hasBssid) {
++        nw_bss_info b;
++        if (find_bss_by_ssid(a.ssid, static_cast<uint8_t>(a.ssid_length), b))
++            remember_link_identity(nullptr, 0, b.bssid);
++    }
+     __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
+     log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, key length %u cipher %u\n", rq.req_len,
+         a.ssid_length, hasBssid, a.key_length, a.key_cipher);
+@@ -943,10 +1107,13 @@ int apple80211(bool set, apple80211req &rq)
+                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+                 nw_wifi_disconnect();
+                 post_link_down(false, 0);
++                cancel_scan_cache_updated();
+                 log("a80211: radio off (%s)\n", board ? "the board's join pauses until power on" : "no board join");
+             } else {
+                 gLinkSuppressed = false;
+             }
++            if (!on)
++                __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
+             gPower = on;
+             nw_wifi_power(on);
+             x1e_wifi_awdl_radio_power(on ? 1 : 0);
+@@ -1097,23 +1264,45 @@ int apple80211(bool set, apple80211req &rq)
+         fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
+         if (gResultsShown < 24) {
+             ++gResultsShown;
+-            log("a80211: scan result %u: %u MHz %d dBm \"%.*s\"\n", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len,
+-                reinterpret_cast<const char *>(b.ssid));
++            log("a80211: scan result %u: %u MHz %d dBm, name length %u\n", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len);
+         }
+         return copy_out(rq, &out.res, sizeof out.res);
+     }
+     case kCurrentNetwork: {
+         if (st.state < NW_STA_ASSOC) return ENOENT;
+-        nw_bss_info b;
+-        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++)
++        nw_bss_info b{};
++        bool found = false;
++        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++) {
+             if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
+-                const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
+-                fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
+-                out.res.rssi = st.signal_dbm;
+-                out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
+-                return copy_out(rq, &out.res, sizeof out.res);
++                found = true;
++                break;
+             }
+-        return ENOENT;
++        }
++        if (!found && st.ssid_len && extra(2u))
++            found = find_bss_by_ssid(st.ssid, st.ssid_len, b);
++        if (!found) {
++            if (!extra(2u))
++                return ENOENT;
++            memset(&b, 0, sizeof b);
++            if (bssid_valid(st.bssid))
++                memcpy(b.bssid, st.bssid, 6);
++            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
++            memcpy(b.ssid, st.ssid, b.ssid_len);
++            b.freq_mhz = st.freq_mhz;
++            b.signal_dbm = st.signal_dbm;
++            static unsigned said;
++            if (said++ < 4)
++                log("a80211: current network not in scan cache; built from link state (ssid len %u, freq %u)\n",
++                    b.ssid_len, b.freq_mhz);
++        } else if (st.ssid_len && extra(2u)) {
++            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
++            memcpy(b.ssid, st.ssid, b.ssid_len);
++        }
++        const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
++        fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
++        out.res.rssi = st.signal_dbm;
++        out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
++        return copy_out(rq, &out.res, sizeof out.res);
+     }
+     default: return EOPNOTSUPP;
+     }
+@@ -1155,6 +1344,8 @@ int handle(unsigned long cmd, apple80211req &rq, bool viaClient)
+ 
+ // SYSCTL_OID_MANUAL, as X1EWifi.cpp's: SYSCTL_PROC marks the node permanent, and registering a permanent node after boot
+ // panics ("Use sysctl_register_oid_early to register permanent nodes", 4.33d).
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_wifi_extra, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &x1e_wifi_extra, 0, sysctl_handle_int, "I",
++                  "Wi-Fi: 1 scan result events, 2 current network from the link, 4 wider first search, 8 link quality");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_a80211_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, ring_sysctl,
+                   "", "X1E W6: Apple80211 request log (airportd <-> driver)");
+ 
+@@ -1170,7 +1361,11 @@ extern "C" void x1e_a80211_init(void)
+ {
+     gRing = static_cast<char *>(IOMallocData(kRingBytes));
+     gRingLock = IOSimpleLockAlloc();
++    x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
++    gScanCacheLock = IOSimpleLockAlloc();
++    gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
++    sysctl_register_oid(&sysctl__debug_medion_wifi_extra);
+     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
+     log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u\n", gMode);
+ }
+@@ -1222,6 +1417,7 @@ extern "C" void x1e_a80211_scan_done(void)
+     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+     gScanCursor = 0;
+     post_event(kEvScanDone, nullptr, 0);
++    schedule_scan_cache_updated();
+ }
+ 
+ extern "C" void x1e_a80211_connect_done(int result)
+@@ -1238,6 +1434,22 @@ extern "C" void x1e_a80211_connect_done(int result)
+     }
+     gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
++    if (result == NW_RES_OK) {
++        if (snapshot.ssid_len && snapshot.ssid_len <= sizeof gLinkSsid)
++            remember_link_identity(snapshot.ssid, snapshot.ssid_len, nullptr);
++        if (bssid_valid(snapshot.bssid))
++            memcpy(gLinkBssid, snapshot.bssid, 6);
++        nw_bss_info b;
++        if (bssid_valid(gLinkBssid) && find_bss_by_bssid(gLinkBssid, b)) {
++            if (!gLinkSsidLen && b.ssid_len)
++                remember_link_identity(b.ssid, b.ssid_len, nullptr);
++        } else if (!bssid_valid(gLinkBssid) && gLinkSsidLen && find_bss_by_ssid(gLinkSsid, gLinkSsidLen, b)) {
++            memcpy(gLinkBssid, b.bssid, 6);
++        }
++        log("a80211: link up, ssid length %u, bssid known %d, freq %u\n", gLinkSsidLen, bssid_valid(gLinkBssid), snapshot.freq_mhz);
++    } else {
++        forget_link_identity();
++    }
+     post_link(result == NW_RES_OK);
+     if (pending)
+         post_association_result();
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index 10d8ddd..7ef1e85 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -46,6 +46,7 @@ extern "C" {
+ #include <sys/sysctl.h>
+ #include <libkern/c++/OSString.h>
+ #include "X1EWifiEthernet.h"
++extern "C" uint32_t x1e_wifi_extra;   // X1EApple80211.cpp, debug.medion_wifi_extra
+ #include "X1EWifiAwdl.h"
+ #include "X1EWifiSleepMask.h"
+ #include "../native-display/X1EPlatformShared.h"
+@@ -1075,14 +1076,7 @@ void evScanDone()
+         nw_bss_info b;
+         if (nw_wifi_bss_get(i, &b))
+             continue;
+-        char ssid[33];
+-        unsigned l = b.ssid_len > 32 ? 32 : b.ssid_len;
+-        for (unsigned k = 0; k < l; k++)
+-            ssid[k] = (b.ssid[k] >= 0x20 && b.ssid[k] < 0x7f) ? char(b.ssid[k]) : '?';
+-        ssid[l] = 0;
+-        xlog("  %02x:%02x:%02x:%02x:%02x:%02x %4u MHz %4d dBm caps=%#06x \"%s\"\n",
+-              b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5],
+-              b.freq_mhz, b.signal_dbm, b.caps, ssid);
++        xlog("  %4u MHz %4d dBm caps=%#06x, name length %u\n", b.freq_mhz, b.signal_dbm, b.caps, b.ssid_len);   // no names, no addresses
+     }
+     x1e_a80211_scan_done();
+ }
+@@ -1924,6 +1918,11 @@ void worker(void *, wait_result_t)
+         }
+         nw_wifi_status st;
+         nw_wifi_status_get(&st);
++        // Recheck on the existing stats tick so enabling en0 again or a
++        // delayed ifnet attachment cannot leave the last OFF value stuck.
++        if ((st.state != lastState || now >= nextStats) && gEthAttached && gEth.quality &&
++            (__atomic_load_n(&x1e_wifi_extra, __ATOMIC_RELAXED) & 8u))
++            gEth.quality(st.state == NW_STA_UP, st.signal_dbm);
+         if (st.state != lastState) {
+             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
+             lastState = st.state;
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiEthernet.h b/tools/stage1-kc/native-wifi/X1EWifiEthernet.h
+index 301bb6a..ea3056a 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifiEthernet.h
++++ b/tools/stage1-kc/native-wifi/X1EWifiEthernet.h
+@@ -39,6 +39,7 @@ struct X1EWifiEthernetOps {
+     void (*inputFlush)(void);                            // end of a receive batch
+     void (*link)(int up);                                // 802.1X port authorized (1) / link gone (0)
+     void (*address)(const uint8_t mac[6]);               // the radio's address; en0 takes it over
++    void (*quality)(bool stationUp, int dbm);             // from the worker, never from a BSD ioctl
+ };
+ 
+ struct X1EAwdlEthernetOps {
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiQuality.h b/tools/stage1-kc/native-wifi/X1EWifiQuality.h
+new file mode 100644
+index 0000000..2b98637
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EWifiQuality.h
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++// XNU bsd/net/if_private.h IFNET_LQM_THRESH_* buckets. RSSI cutoffs are
++// estimates. A quiet, associated station with no RSSI sample is not OFF.
++// Never infer ABORT from signal alone: it would forcibly close TCP sockets.
++inline constexpr int x1eWifiQuality(bool enabled, bool authorized, bool stationUp, int dbm)
++{
++    if (!enabled || !authorized || !stationUp)
++        return -2; // OFF
++    if (dbm >= 0 || dbm <= -127)
++        return -1; // UNKNOWN
++    return dbm >= -72 ? 100 : dbm >= -82 ? 50 : 20;
++}
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_join_coverage.cpp b/tools/stage1-kc/native-wifi/test_wifi_join_coverage.cpp
+new file mode 100644
+index 0000000..046de12
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_join_coverage.cpp
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "WifiJoinCoverage.h"
++#include <algorithm>
++#include <cassert>
++#include <cstdio>
++#include <random>
++
++struct nw_wifi_channel {
++    uint32_t freq_mhz, flags;
++};
++constexpr unsigned excluded = 1u | 4u | 128u; // disabled, DFS, no 20 MHz in this fixture
++
++int main()
++{
++
++    // All moves between the two common 5 GHz blocks. Include passive-only
++    // channels, preserve their flags, and leave the caller's list at the tail.
++    nw_wifi_channel common[11] = { { 5180, 2 }, { 5200, 2 }, { 5220, 2 }, { 5240, 2 }, { 5745, 2 }, { 5765, 2 },
++        { 5785, 2 }, { 5805, 2 }, { 5825, 2 }, { 5260, 4 }, { 5975, 2 } };
++    unsigned transitions = 0;
++    for (unsigned i = 0; i < 9; i++)
++        for (unsigned j = 0; j < 9; j++)
++            if (i != j) {
++                unsigned f[64] = { common[i].freq_mhz, 2437 };
++                unsigned n = joinCoverage(f, 2, common, 11, excluded);
++                assert(n == 10 && f[8] == common[i].freq_mhz && f[9] == 2437);
++                assert(std::count(f, f + n, common[j].freq_mhz) == 1);
++                assert(common[j].flags == 2);
++                for (auto bad : { 5260u, 5975u })
++                    assert(std::count(f, f + n, bad) == 0);
++                transitions++;
++            }
++    assert(!joinCoverageEligible(true, 3, true, 0, false, 2, false));
++    assert(!joinCoverageEligible(true, 1, true, 1, false, 2, false));
++    assert(!joinCoverageEligible(true, 1, true, 0, false, 2, true));
++    assert(!joinCoverageEligible(true, 1, false, 0, false, 2, false));
++    printf(
++        "PASS %u 5GHz channel moves, regulatory flags unchanged, cached/linked/busy excluded\n", transitions);
++
++    for (int i = 0; i < 16; i++)
++        for (unsigned c = 0; c <= 65; c++)
++            assert(
++                joinCoverageEligible(i & 1, 1, i & 2, i & 4, i & 8, c, false) == (i == 3 && c > 0 && c <= 8));
++    unsigned m[64] = { 5180, 2437 };
++    nw_wifi_channel hw[] = { { 5180, 0 }, { 5200, 0 }, { 5220, 1 }, { 5240, 128 }, { 5260, 4 }, { 5700, 2 },
++        { 5745, 0 }, { 5955, 0 }, { 5200, 0 } };
++    assert(joinCoverage(m, 2, hw, 9, excluded) == 4 && m[0] == 5200 && m[1] == 5745 && m[2] == 5180
++        && m[3] == 2437);
++    unsigned small[3] = { 2412, 5180 };
++    assert(joinCoverage(small, 2, common, 11, excluded) == 3);
++    assert(small[0] == 5200 && small[1] == 2412 && small[2] == 5180);
++    assert(joinCoverage(m, 2, static_cast<const nw_wifi_channel*>(nullptr), 9, excluded) == 2);
++    std::mt19937 rng(163);
++    for (int i = 0; i < 5000; i++) {
++        nw_wifi_channel c[100];
++        unsigned f[64] = { 2437, 5180 };
++        for (auto& a : c)
++            a = { 5000u + unsigned(rng() % 210) * 5u, unsigned(rng() % 3 == 0 ? rng() % 256 : 0) };
++        auto n = joinCoverage(f, 2, c, 100, excluded);
++        assert(n >= 2 && n <= 11 && f[n - 2] == 2437 && f[n - 1] == 5180);
++        for (unsigned j = 0; j + 2 < n; j++) {
++            assert(f[j] >= 5180 && f[j] <= 5825 && std::find(f, f + j, f[j]) == f + j);
++            assert(
++                std::any_of(c, c + 100, [&](auto a) { return a.freq_mhz == f[j] && !(a.flags & excluded); }));
++        }
++    }
++    printf("PASS join coverage, 36+6 -> 40,149, 5000 randomized regulatory sets\n");
++}
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_quality.cpp b/tools/stage1-kc/native-wifi/test_wifi_quality.cpp
+new file mode 100644
+index 0000000..efd1785
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_quality.cpp
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "X1EWifiQuality.h"
++#include <cassert>
++#include <cstdio>
++
++int main()
++{
++    unsigned count = 0;
++    for (unsigned flags = 0; flags < 8; ++flags) {
++        for (int dbm = -128; dbm < 128; ++dbm) {
++            int metric = x1eWifiQuality(flags & 1, flags & 2, flags & 4, dbm);
++            if (flags != 7)
++                assert(metric == -2);
++            else if (dbm <= -127 || dbm >= 0)
++                assert(metric == -1);
++            else {
++                assert(metric == 20 || metric == 50 || metric == 100);
++                assert(metric >= x1eWifiQuality(true, true, true, dbm - 1));
++            }
++            ++count;
++        }
++    }
++    assert(x1eWifiQuality(true, true, true, -72) == 100);
++    assert(x1eWifiQuality(true, true, true, -73) == 50);
++    assert(x1eWifiQuality(true, true, true, -82) == 50);
++    assert(x1eWifiQuality(true, true, true, -83) == 20);
++    printf("PASS %u link state and signal combinations, plus RSSI boundaries\n", count);
++}
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_scan_cache_notify.cpp b/tools/stage1-kc/native-wifi/test_wifi_scan_cache_notify.cpp
+new file mode 100644
+index 0000000..f0aa824
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_scan_cache_notify.cpp
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "WifiScanCacheNotify.h"
++
++#include <cassert>
++#include <cstdio>
++
++static void testConstants()
++{
++    static_assert(X1E_A80211_EV_SCAN_CACHE_UPDATED == 15u, "APPLE80211_M_SCAN_CACHE_UPDATED is 0x0f");
++    static_assert(X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS == 50u, "50 ms coalesce delay");
++}
++
++static void testNormalScanSchedulesAndFires()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 0;
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 1000, &delay));
++    assert(delay == 50u);
++    assert(st.pending);
++    assert(st.fire_at_ms == 1050);
++    assert(st.scheduled_count == 1);
++    assert(st.coalesced_count == 0);
++
++    assert(x1e_wifi_scan_cache_notify_on_fire(&st, true));
++    assert(!st.pending);
++    assert(st.emitted_count == 1);
++}
++
++static void testBackToBackScansCoalesce()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 0;
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 2000, &delay));
++    assert(st.scheduled_count == 1);
++    assert(st.coalesced_count == 0);
++
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 2020, &delay));
++    assert(delay == 50u);
++    assert(st.scheduled_count == 1);
++    assert(st.coalesced_count == 1);
++    assert(st.fire_at_ms == 2070);
++
++    assert(x1e_wifi_scan_cache_notify_on_fire(&st, true));
++    assert(st.emitted_count == 1);
++    assert(!st.pending);
++
++    // After firing, a later scan starts a fresh schedule.
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 2100, &delay));
++    assert(st.scheduled_count == 2);
++    assert(st.coalesced_count == 1);
++}
++
++static void testCachedSyncReadNeverSchedules()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 999;
++    assert(!x1e_wifi_scan_cache_notify_on_scan_done(&st, true, true, 3000, &delay));
++    assert(delay == 999);
++    assert(!st.pending);
++    assert(st.scheduled_count == 0);
++}
++
++static void testPowerOffCancelsAndSuppressesRace()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 0;
++    // Power off ignores scan done.
++    assert(!x1e_wifi_scan_cache_notify_on_scan_done(&st, false, false, 4000, &delay));
++    assert(!x1e_wifi_scan_cache_notify_on_power_off(&st));
++    assert(st.cancelled_count == 0);
++
++    // Pending notification cancelled on power off.
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 4100, &delay));
++    assert(x1e_wifi_scan_cache_notify_on_power_off(&st));
++    assert(!st.pending);
++    assert(st.cancelled_count == 1);
++    assert(!x1e_wifi_scan_cache_notify_on_power_off(&st));
++    assert(st.cancelled_count == 1);
++
++    // Callback racing with power off suppresses emit.
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 4200, &delay));
++    assert(!x1e_wifi_scan_cache_notify_on_fire(&st, false));
++    assert(!st.pending);
++    assert(st.emitted_count == 0);
++}
++
++int main()
++{
++    testConstants();
++    testNormalScanSchedulesAndFires();
++    testBackToBackScansCoalesce();
++    testCachedSyncReadNeverSchedules();
++    testPowerOffCancelsAndSuppressesRace();
++    std::printf("test_wifi_scan_cache_notify: ALL_PASSED\n");
++    return 0;
++}

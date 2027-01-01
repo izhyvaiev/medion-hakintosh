@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] audio: report the latency the speaker really has
+
+From Snapdragon-Hackintosh bc4b38f by JohnWJ-co, adapted to the plug-in with separate headphone devices.
+---
+ .../native-audio/hal/X1EAudioPlugIn.c         | 49 +++++++++++++------
+ 1 file changed, 33 insertions(+), 16 deletions(-)
+
+diff --git a/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c b/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c
+index 93f6399..74c2fd0 100644
+--- a/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c
++++ b/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c
+@@ -187,18 +187,34 @@ static AudioStreamBasicDescription makeFormat(UInt32 channels) {
+     return f;
+ }
+ 
+-static UInt32 latencyFrames(void) {
+-    return (gControl && gControl->lead_frames) ? gControl->lead_frames : (2u * X1E_AUDIO_PERIOD_FRAMES);
++/*
++ * Timing of the speakers and built-in microphones. The kernel plays (captures) ring frame n when its own clock, out_anchor_host + n,
++ * says n. The clock given to CoreAudio runs leadFrames() ahead of that, so CoreAudio writes that much earlier. The lead is the
++ * ring's margin and also the real time from CoreAudio's timestamp to the speaker, so it is the output latency. It is not repeated in
++ * the safety offset: players add both, and sound then comes out before the picture. Input frames are renumbered by the same lead.
++ * (Snapdragon-Hackintosh bc4b38f, JohnWJ-co)
++ * The headphone jack has its own, much shorter distances and keeps the kernel's clock.
++ */
++static Boolean ownDelay(const Dev *v) { return gJack && v != &gDev[kMain] && gJack->out_offset; }
++
++static UInt32 leadFrames(const Dev *v) {
++    return ownDelay(v) ? 0u : (gControl && gControl->lead_frames) ? gControl->lead_frames : (2u * X1E_AUDIO_PERIOD_FRAMES);
++}
++
++/* Distance from "now" at which macOS reads and writes. */
++static UInt32 safetyFrames(const Dev *v, AudioObjectPropertyScope scope) {
++    if (ownDelay(v)) return v == &gDev[kPhones] ? gJack->out_offset : gJack->in_offset;
++    return scope == kAudioObjectPropertyScopeInput ? leadFrames(v) + 2u * X1E_AUDIO_PERIOD_FRAMES : X1E_AUDIO_PERIOD_FRAMES;
+ }
+ 
+-/* Distance from "now" at which macOS reads and writes. The headphone jack has its own, much shorter one. */
+-static UInt32 safetyFrames(const Dev *v) {
+-    const UInt32 jack = !gJack || v == &gDev[kMain] ? 0u : v == &gDev[kPhones] ? gJack->out_offset : gJack->in_offset;
+-    return jack ? jack : latencyFrames() + 2u * X1E_AUDIO_PERIOD_FRAMES;
++static UInt32 deviceLatency(const Dev *v, AudioObjectPropertyScope scope) {
++    return X1E_AUDIO_PERIOD_FRAMES + (scope == kAudioObjectPropertyScopeInput ? 0u : leadFrames(v));
+ }
+ 
+-static UInt32 deviceLatency(const Dev *v) {
+-    return gJack && v != &gDev[kMain] && gJack->out_offset ? X1E_AUDIO_PERIOD_FRAMES : latencyFrames();
++/* Host time of sample 0 on the clock CoreAudio sees. */
++static uint64_t clockAnchor(const Dev *v) {
++    const uint64_t anchor = gControl->out_anchor_host, lead = (uint64_t)((Float64)leadFrames(v) * gHostTicksPerFrame);
++    return anchor > lead ? anchor - lead : 0ULL;
+ }
+ 
+ static Float32 toDb(Float32 scalar) {
+@@ -520,8 +536,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
+         case kAudioDevicePropertyDeviceIsRunning:            REPLY(UInt32, v->users > 0 ? 1u : 0u);
+         case kAudioDevicePropertyDeviceCanBeDefaultDevice:   REPLY(UInt32, 1);
+         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
+-        case kAudioDevicePropertyLatency:                    REPLY(UInt32, deviceLatency(v));
+-        case kAudioDevicePropertySafetyOffset:               REPLY(UInt32, safetyFrames(v));
++        case kAudioDevicePropertyLatency:                    REPLY(UInt32, deviceLatency(v, a->mScope));
++        case kAudioDevicePropertySafetyOffset:               REPLY(UInt32, safetyFrames(v, a->mScope));
+         case kAudioDevicePropertyNominalSampleRate:          REPLY(Float64, kRate);
+         case kAudioDevicePropertyAvailableNominalSampleRates: {
+             AudioValueRange r = {kRate, kRate};
+@@ -652,7 +668,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
+             if (st & X1EAudioOutputReady) (void)callSel(v->startSel[0]);
+             if (st & X1EAudioInputReady)  (void)callSel(v->startSel[1]);
+             const uint64_t host   = mach_absolute_time();
+-            const uint64_t anchor = gControl->out_anchor_host;
++            const uint64_t anchor = clockAnchor(v);
+             v->zeroOrigin = (host > anchor && gHostTicksPerFrame > 0.0)
+                                 ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame)
+                                 : 0ULL;
+@@ -683,7 +699,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o,
+     Dev *v;
+     if (roleOf(o, &v) != kRoleDevice) return kAudioHardwareBadObjectError;
+     if (!gControl || gHostTicksPerFrame <= 0.0) return kAudioHardwareNotRunningError;
+-    const uint64_t anchor = gControl->out_anchor_host;
++    const uint64_t anchor = clockAnchor(v);
+     const uint64_t now    = mach_absolute_time();
+     const Float64  period = gHostTicksPerFrame * (Float64)kZeroPeriod;
+     const uint64_t origin = anchor + (uint64_t)((Float64)v->zeroOrigin * gHostTicksPerFrame);
+@@ -754,12 +770,13 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
+     } else if (op == kAudioServerPlugInIOOperationReadInput && role == kRoleInStream && v->in) {
+         Float32 *dst = (Float32 *)mainBuf;
+         uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
+-        const uint64_t written = *v->inWritten;
++        const uint64_t written = *v->inWritten, lead = leadFrames(v);
+         const UInt32 ch = v->inChannels;
+-        if (t + frames > written) diag->in_misses += 1;
++        if (t + frames > written + lead) diag->in_misses += 1;
+         for (UInt32 i = 0; i < frames; ++i, ++t) {
+-            const int16_t *src = v->in + ch * (t % X1E_AUDIO_RING_FRAMES);
+-            for (UInt32 c = 0; c < ch; ++c) dst[ch * i + c] = t < written ? (Float32)src[c] / 32768.0f : 0.0f;
++            const Boolean have = t >= lead && t - lead < written;
++            const int16_t *src = v->in + ch * ((have ? t - lead : 0u) % X1E_AUDIO_RING_FRAMES);
++            for (UInt32 c = 0; c < ch; ++c) dst[ch * i + c] = have ? (Float32)src[c] / 32768.0f : 0.0f;
+         }
+     }
+     return 0;

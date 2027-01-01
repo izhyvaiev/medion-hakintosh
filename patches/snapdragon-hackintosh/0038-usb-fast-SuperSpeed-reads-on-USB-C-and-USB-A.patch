@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] usb: fast SuperSpeed reads on USB-C and USB-A
+
+The receive threshold part of Snapdragon-Hackintosh 9c90cd1 by Dr_Black, without its 250 us polling.
+Written only to a halted controller that holds exactly the firmware value, and again after every sleep. Switch debug.medion_usb_rx.
+---
+ tools/stage1-kc/native-usb/MedionUsbRest.h | 28 +++++++++++++++++++++-
+ tools/stage1-kc/native-usb/MedionUsbRx.h   | 21 ++++++++++++++++
+ tools/stage1-kc/native-usb/X1EUsbXhci.cpp  |  1 +
+ tools/stage1-kc/native-usb/test_usb_rx.cpp | 22 +++++++++++++++++
+ 4 files changed, 71 insertions(+), 1 deletion(-)
+ create mode 100644 tools/stage1-kc/native-usb/MedionUsbRx.h
+ create mode 100644 tools/stage1-kc/native-usb/test_usb_rx.cpp
+
+diff --git a/tools/stage1-kc/native-usb/MedionUsbRest.h b/tools/stage1-kc/native-usb/MedionUsbRest.h
+index cc1e4d7..1cd00ed 100644
+--- a/tools/stage1-kc/native-usb/MedionUsbRest.h
++++ b/tools/stage1-kc/native-usb/MedionUsbRest.h
+@@ -15,6 +15,7 @@
+ #pragma once
+ extern "C" { uint32_t x1e_collapse_want(void); uint32_t x1e_collapse_now(void); uint32_t x1e_collapse_was_full(void); void x1e_collapse_parked(uint32_t part); void x1e_sleep_keep_buses(uint32_t who, bool keep); }  // kernel, x1e_collapse.h
+ 
++#include "MedionUsbRx.h"
+ #include "MedionUsbSettle.h"
+ 
+ namespace medionusb {
+@@ -315,6 +316,27 @@ static void usbcPhyUp()
+     IOLog("[medion-usb] USB-C PHY on again after %u us%s: status=%#x\n", us, us < 10000u ? "" : " (NOT READY)", pcs(0x14u));
+ }
+ 
++// Receive threshold (MedionUsbRx.h): at start, before macOS gets the controller, and after every sleep while it is still stopped.
++static volatile uint32_t gRxFast = 1u;
++static uint32_t gRxSeen[kCount], gRxNow[kCount];       // register as found at start / as it is now
++static void rxThreshold(uint32_t i, bool first)
++{
++    if (!i || i >= kCount || !gSlot[i].regs || (!first && !powered(i))) return;
++    volatile uint32_t *r = gSlot[i].regs;
++    const uint32_t core = mmioRead32(r, kDwc3Gsnpsid), now = mmioRead32(r, medionrx::kReg);
++    if (first) gRxSeen[i] = now;
++    if (const uint32_t v = medionrx::next(core, mmioRead32(r, 0x20u), mmioRead32(r, 0x24u), now, want(gRxFast) != 0u)) mmioWrite32(r, medionrx::kReg, v);
++    gRxNow[i] = mmioRead32(r, medionrx::kReg);
++}
++static int rxSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    char t[120];
++    const int n = snprintf(t, sizeof(t), "usb-c %#x -> %#x, usb-a %#x -> %#x", gRxSeen[1], gRxNow[1], gRxSeen[2], gRxNow[2]);
++    return SYSCTL_OUT(req, t, size_t(n) + 1u);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_usb_rx_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, rxSysctl, "A",
++    "USB receive threshold register, found -> now (0xf30000 fast, 0x4f30000 as the firmware left it)");
++
+ // X1EUsbManager::callPlatformFunction: the kernel's last step before sleep and first after it (thread context).
+ struct KeptRange { bool phy; uint16_t from, to; };       // of the camera's controller, or of its USB 2 PHY
+ static constexpr KeptRange kKept[] = { { false, 0xc100, 0xc114 }, { false, 0xc11c, 0xc120 }, { false, 0xc128, 0xc130 }, { false, 0xc200, 0xc204 }, { false, 0xc2c0, 0xc2c4 },
+@@ -359,7 +381,7 @@ static bool hook(const OSSymbol *name)
+         if (want(gLog)) showAll("woken");
+         if (x1e_collapse_was_full()) keptPass(true);
+         if (x1e_collapse_want()) __atomic_store_n(&gCamNew, 1u, __ATOMIC_RELEASE);     // it fails after the lighter sleep too
+-        for (uint32_t i = 0; i < kCount; i++) phyRestore(i, "wake");
++        for (uint32_t i = 0; i < kCount; i++) { phyRestore(i, "wake"); rxThreshold(i, false); }
+         return true;
+     }
+     return false;
+@@ -382,8 +404,12 @@ MEDION_USB_SWITCH(medion_usb_susphy, gSusphy, 7, "USB PHYs may suspend while asl
+ 
+ MEDION_USB_SWITCH(medion_usbc_phy, gUsbcPhyRest, 1, "empty USB-C port: SuperSpeed part off while asleep (0/1)");
+ 
++MEDION_USB_SWITCH(medion_usb_rx, gRxFast, 1, "fast USB 3 reads (0/1), takes effect at the next sleep");
++
+ static void registerSwitches()
+ {
++    sysctl_register_oid(&sysctl__debug_medion_usb_rx);
++    sysctl_register_oid(&sysctl__debug_medion_usb_rx_state);
+     sysctl_register_oid(&sysctl__debug_medion_usbc_phy);
+     sysctl_register_oid(&sysctl__debug_medion_usb_u3);
+     sysctl_register_oid(&sysctl__debug_medion_usb_susphy);
+diff --git a/tools/stage1-kc/native-usb/MedionUsbRx.h b/tools/stage1-kc/native-usb/MedionUsbRx.h
+new file mode 100644
+index 0000000..a3155a6
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/MedionUsbRx.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// Receive threshold of the USB 3.1 controllers (USB-C and the internal hub with the USB-A ports).
++// The firmware of this chip switches a programmed receive threshold on. Long SuperSpeed reads then move only 3 KiB per 125 us (about
++// 24 MB/s). Off is the controller's own default. Found and measured on a Yoga Slim 7x by Dr_Black (Snapdragon-Hackintosh 9c90cd1).
++// The register is written only while the controller is stopped and only when it holds exactly the firmware's value or ours.
++#pragma once
++#include <stdint.h>
++
++namespace medionrx {
++constexpr uint32_t kReg = 0xc10cu, kCore31 = 0x33313130u;          // GRXTHRCFG; "3110", the only core version this was seen on
++constexpr uint32_t kFirmware = 0x04f30000u, kFast = kFirmware & ~(1u << 26);
++
++// The value to write, or 0 for "leave it alone" (0 is never a value we write).
++inline uint32_t next(uint32_t core, uint32_t cmd, uint32_t sts, uint32_t now, bool fast)
++{
++    if (core != kCore31 || cmd == 0xffffffffu || (cmd & 1u) || !(sts & 1u) || (now != kFirmware && now != kFast)) return 0u;
++    const uint32_t want = fast ? kFast : kFirmware;
++    return now == want ? 0u : want;
++}
++} // namespace medionrx
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index fa9ba38..2169690 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -2143,6 +2143,7 @@ bool X1EUsbManager::start(IOService *provider)
+                 camPrepare(desc, capVer, hcs1, mmioRead32(base, 0x10u), mmioRead32(base, 0x18u));
+             validMask[idx] = true;
+             medionusb::add(idx, desc.phys, capVer, maxPorts);
++            medionusb::rxThreshold(idx, true);
+             connectedMask[idx] = hasConnectedPort;
+             validSids[validCount++] = desc.smmuSid;
+         }
+diff --git a/tools/stage1-kc/native-usb/test_usb_rx.cpp b/tools/stage1-kc/native-usb/test_usb_rx.cpp
+new file mode 100644
+index 0000000..4978e4c
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/test_usb_rx.cpp
+@@ -0,0 +1,22 @@
++// g++ -std=c++17 -fsanitize=address,undefined test_usb_rx.cpp && ./a.out
++#include "MedionUsbRx.h"
++#include <cassert>
++#include <cstdio>
++using namespace medionrx;
++int main()
++{
++    assert(kFast == 0x00f30000u);
++    assert(next(kCore31, 0u, 0x11u, kFirmware, true) == kFast);       // halted, firmware value
++    assert(next(kCore31, 0u, 1u, kFast, true) == 0u);                 // already done (after a wake that kept the registers)
++    assert(next(kCore31, 0u, 1u, kFast, false) == kFirmware);         // switched off again
++    assert(next(kCore31, 1u, 0u, kFirmware, true) == 0u);             // running
++    assert(next(kCore31, 1u, 1u, kFirmware, true) == 0u);             // told to run, not yet running
++    assert(next(kCore31, 0u, 0u, kFirmware, true) == 0u);             // still stopping
++    assert(next(0x5533330au, 0u, 1u, kFirmware, true) == 0u);         // the camera's older core
++    assert(next(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, true) == 0u);   // no power
++    for (uint64_t v = 0; v < (1ull << 32); v += 65537u) {             // any other value is left alone
++        const uint32_t x = uint32_t(v);
++        if (x != kFirmware && x != kFast) assert(next(kCore31, 0u, 1u, x, true) == 0u && next(kCore31, 0u, 1u, x, false) == 0u);
++    }
++    puts("USB receive threshold PASS");
++}

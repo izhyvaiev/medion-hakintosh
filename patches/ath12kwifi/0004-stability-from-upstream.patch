@@ -1,0 +1,73 @@
+stability: fixes from upstream
+
+From sqlsec/Snapdragon-Hackintosh: a8c95a6, 6861d82, 429ac5e, kernel part of d373f96, and sqlsec/Ath12kWifi #31.
+Assembler comments (';') had removed the timer reads behind x1e-panic-wait and the barriers before a PSCI call. The DMA pool of
+the Wi-Fi driver keeps its lists outside the memory the firmware writes to; no endless stop when a work cancels itself.
+---
+
+--- a/shim/src/lx_rt.c
++++ b/shim/src/lx_rt.c
+@@ -246,8 +246,30 @@
+   flushing_depth--;
+   return true;
+ }
+-bool lx_cancel_work_sync(struct work_struct *work) { BUG_ON(is_running(work)); return lx_cancel_work(work); }
+-bool lx_cancel_delayed_sync(struct delayed_work *work) { BUG_ON(is_running(&work->work)); return lx_cancel_delayed(work); }
++/* One dispatcher runs every callback on one stack, so a wait inside a work (for
++ * example a firmware recovery wait) can pump the recovery work that cancels
++ * it. Linux blocks in that case until the running work finishes on its own
++ * thread; here the running work is an ancestor and cannot finish before the
++ * cancel returns. Log the site and let the caller and the running work unwind
++ * instead of halting the WiFi worker forever. */
++bool lx_cancel_work_sync(struct work_struct *work) {
++  if (is_running(work)) {
++    lx_log(4, "workqueue: cancel_work_sync on running work func%+ld caller%+ld",
++           (long)((uintptr_t)work->func - (uintptr_t)lx_cancel_work_sync),
++           (long)((uintptr_t)__builtin_return_address(0) - (uintptr_t)lx_cancel_work_sync));
++    return false;
++  }
++  return lx_cancel_work(work);
++}
++bool lx_cancel_delayed_sync(struct delayed_work *work) {
++  if (is_running(&work->work)) {
++    lx_log(4, "workqueue: cancel_delayed_work_sync on running work func%+ld caller%+ld",
++           (long)((uintptr_t)work->work.func - (uintptr_t)lx_cancel_delayed_sync),
++           (long)((uintptr_t)__builtin_return_address(0) - (uintptr_t)lx_cancel_delayed_sync));
++    return false;
++  }
++  return lx_cancel_delayed(work);
++}
+ bool lx_flush_delayed(struct delayed_work *work) {
+   if (work->armed) {
+     struct workqueue_struct *queue = work->work.queue;
+--- a/tests/runtime_test.c
++++ b/tests/runtime_test.c
+@@ -166,6 +166,16 @@
+ static void ordered_last(struct work_struct *work) { (void)work; ordered_sequence[ordered_used++] = 4; }
+ static void flushed_callback(struct work_struct *work) { (void)work; flush_calls++; }
+ static void freeing_callback(struct work_struct *work) { freed_work_calls++; free(work); }
++static unsigned self_cancel_calls, self_cancel_delayed_calls;
++static void self_cancel_callback(struct work_struct *work) {
++  assert(!cancel_work_sync(work));
++  self_cancel_calls++;
++}
++static void self_cancel_delayed_callback(struct work_struct *work) {
++  struct delayed_work *delayed = container_of(work, struct delayed_work, work);
++  assert(!cancel_delayed_work_sync(delayed));
++  self_cancel_delayed_calls++;
++}
+ static void workqueue_contracts(void) {
+   ordered_queue = alloc_ordered_workqueue("radio-%u", WQ_MEM_RECLAIM, 3u);
+   assert(ordered_queue && ordered_queue->max_active == 1 && !strcmp(ordered_queue->name, "radio-3"));
+@@ -187,6 +197,11 @@
+   assert(queue_delayed_work(ordered_queue, &later, 1000) && cancel_delayed_work_sync(&later));
+   struct work_struct *freed = malloc(sizeof(*freed)); assert(freed); INIT_WORK(freed, freeing_callback);
+   assert(queue_work(ordered_queue, freed) && flush_work(freed) && freed_work_calls == 1);
++  DECLARE_WORK(self, self_cancel_callback); DECLARE_DELAYED_WORK(self_later, self_cancel_delayed_callback);
++  assert(queue_work(ordered_queue, &self));
++  flush_workqueue(ordered_queue); assert(self_cancel_calls == 1);
++  assert(queue_delayed_work(ordered_queue, &self_later, 0));
++  flush_workqueue(ordered_queue); assert(self_cancel_delayed_calls == 1);
+   assert(queue_work(ordered_queue, &flushed));
+   destroy_workqueue(ordered_queue); ordered_queue = NULL; assert(flush_calls == 3);
+ }

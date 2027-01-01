@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] video: supply level, clock by load, interrupt instead of
+ polling
+
+debug.medion_video: 1 mxc at the level Linux uses, 2 clock 192/366/481 MHz by pixels, 4 wait for GIC SPI 174.
+After arc's Acer branch of Snapdragon-Hackintosh (f5d6a58, 43467f7, 21117ae, MIT).
+---
+ .../native-display/X1EGopDisplay.cpp          |   3 +
+ tools/stage1-kc/native-video/X1EVideoClock.h  |  42 ++++++
+ .../stage1-kc/native-video/X1EVpu33Decoder.h  |  21 ++-
+ tools/stage1-kc/native-video/X1EVpu33Engine.h | 138 +++++++++++++++++-
+ .../native-video/test_video_clock.cpp         |  23 +++
+ 5 files changed, 218 insertions(+), 9 deletions(-)
+ create mode 100644 tools/stage1-kc/native-video/X1EVideoClock.h
+ create mode 100644 tools/stage1-kc/native-video/test_video_clock.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 0afa4bd..9884c04 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -5106,6 +5106,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
+         if (shared) {
+             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_video, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int32_t *>(&x1e_vpu33::gMedionVideo), 0,
++                  sysctl_handle_int, "I", "video unit: 1 supply at the level it needs, 2 clock by load, 4 interrupt instead of polling");
+             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))
+                 hidFn();
+             if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
+@@ -5249,6 +5251,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_sns_probe);
+     sysctl_register_oid(&sysctl__debug_x1e_sns_status);
+     sysctl_register_oid(&sysctl__debug_x1e_als_status);
++    sysctl_register_oid(&sysctl__debug_medion_video);
+     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+diff --git a/tools/stage1-kc/native-video/X1EVideoClock.h b/tools/stage1-kc/native-video/X1EVideoClock.h
+new file mode 100644
+index 0000000..e7854be
+--- /dev/null
++++ b/tools/stage1-kc/native-video/X1EVideoClock.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: MIT
++// Clock of the video core by the pixels it has to put through: 192, 366 or 481 MHz, operating points of the chip. It does about
++// 5 pixels a clock, so these leave it idle two thirds of the time. Idea and figures: arc's Acer branch of Snapdragon-Hackintosh
++// (f5d6a58, MIT), where 4K H.264, HEVC and AV1 came out bit for bit the same. Pure logic, see test_video_clock.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace x1e_vpu33 {
++struct VideoClock {
++    static constexpr uint32_t kTop = 481u;
++    static constexpr uint64_t kWindowNs = 500000000ULL, kPauseNs = 1000000000ULL;
++    uint32_t mhz = kTop, lower = 0u;
++    uint64_t startNs = 0u, pixels = 0u, lastPixels = 0u;
++
++    static uint32_t want(uint64_t mpps) { return mpps > 550u ? kTop : mpps > 260u ? 366u : 192u; }
++    // A new stream: full clock until its real load is known.
++    void open() { mhz = kTop; lower = 0u; startNs = 0u; pixels = 0u; lastPixels = 0u; }
++    // For each decoded picture. Up at once, down after two calm halves of a second.
++    uint32_t frame(uint64_t nowNs, uint64_t count, bool encoding)
++    {
++        if (encoding || count > lastPixels) { open(); lastPixels = count; }
++        if (encoding) return mhz;
++        lastPixels = count;
++        if (!startNs || nowNs < startNs || nowNs - startNs > kPauseNs) {
++            startNs = nowNs ? nowNs : 1u;
++            pixels = 0u;
++            return mhz;
++        }
++        pixels += count;
++        const uint64_t ns = nowNs - startNs;
++        const uint32_t soFar = want(pixels * 1000u / (ns > kWindowNs ? ns : kWindowNs));      // enough for a higher step before the window is over
++        if (soFar > mhz) { mhz = soFar; lower = 0u; }
++        if (ns < kWindowNs) return mhz;
++        const uint32_t w = want(pixels * 1000u / ns);
++        startNs = nowNs;
++        pixels = 0u;
++        if (w >= mhz) { mhz = w; lower = 0u; }
++        else if (++lower >= 2u) { mhz = w; lower = 0u; }
++        return mhz;
++    }
++};
++}
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Decoder.h b/tools/stage1-kc/native-video/X1EVpu33Decoder.h
+index b0be8d7..52683da 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Decoder.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Decoder.h
+@@ -539,6 +539,7 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
+         ev.status    = 0;
+         decPushOut(s, ev);
+         __atomic_add_fetch(&gVpu.decFrames, 1ULL, __ATOMIC_RELAXED);
++        vpuNoteFrameLocked(s.cfg.codedW, s.cfg.codedH);
+         return;
+     }
+ 
+@@ -1059,6 +1060,7 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
+     s.stage = DecStage::InputReady;
+     decPumpOnceLocked(s, 30u);
+     if (s.stage == DecStage::Faulted) { const int e = s.errCode; decCloseLocked(slot); return e; }
++    vpuClockTopLocked();
+     vpuSyncBwFloor(s.bwVoted, true);
+     outSlot = slot;
+     IOLog("[x1e-vpu33] DEC opened slot=%u sid=%#x %s %ux%u (coded %ux%u) %ubit\n",
+@@ -1374,7 +1376,24 @@ static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeout
+ {
+     initLock();
+     IOLockLock(gVpu.lock);
+-    int rc = decPollEventLocked(slot, out, timeoutMs);
++    int rc;
++    if (!medionVideo(4) || timeoutMs == 0u) {
++        rc = decPollEventLocked(slot, out, timeoutMs);
++    } else {
++        /* The lock is open while it waits, and the processor may rest: a picture takes a few ms. */
++        const uint64_t deadline = nowUs() + static_cast<uint64_t>(timeoutMs) * 1000ULL;
++        const uint32_t sid = slot < kMaxDecSessions && gDecSess[slot] ? gDecSess[slot]->sid : 0u;
++        while (!(rc = decPollEventLocked(slot, out, 0u))) {
++            const uint64_t now = nowUs();
++            if (now >= deadline) break;
++            uint64_t left = deadline - now, until = 0;
++            const uint64_t most = messageIrqLocked() ? 20000ULL : 200ULL;   /* an interrupt lost costs one picture, no more */
++            if (left > most) left = most;
++            clock_interval_to_deadline(static_cast<uint32_t>(left), kMicrosecondScale, &until);
++            waitMessageLocked(until);
++            if (!gDecSess[slot] || gDecSess[slot]->sid != sid) { rc = -22; break; }     /* closed meanwhile, or another video's */
++        }
++    }
+     IOLockUnlock(gVpu.lock);
+     return rc;
+ }
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Engine.h b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+index 9d92b98..ee02ede 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Engine.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+@@ -33,9 +33,12 @@
+ #include "../native-display/QcomScm.h"
+ #include "../native-display/X1EPlatformShared.h"
+ #include "X1EVpu33Hfi.h"
++#include "X1EVideoClock.h"
+ #include "X1EVpuIdlePolicy.h"
+ 
+ extern "C" {
++IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
++IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+ int  x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size);
+ int  x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length);
+ void x1e_adsp_fw_close(void *handle);
+@@ -332,6 +335,42 @@ static inline EngineState *vpuState()
+ 
+ #define gVpu (*x1e_vpu33::vpuState())
+ 
++/* debug.medion_video: 1 = the mxc supply at the level Linux asks for instead of its top, 2 = clock by load, 4 = sleep until the
++ * engine's interrupt instead of polling for a finished picture. */
++static volatile int32_t gMedionVideo = 7;
++static inline bool medionVideo(int32_t bit) { return (__atomic_load_n(&gMedionVideo, __ATOMIC_RELAXED) & bit) != 0; }
++static constexpr uint32_t kMedionMxcLevel = 192u;   /* low nominal, enough for every clock up to 481 MHz (Linux, x1e80100.dtsi) */
++
++/* Whether the firmware's messages raise an interrupt here. Otherwise the wrapper keeps them masked, and waits poll. */
++static bool gVpuIrqOn, gVpuIrqTried;
++static uint32_t maskIntrLocked()
++{
++    const uint32_t both = X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD, raw = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
++    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, gVpuIrqOn ? raw & ~both : raw | both);
++    return raw;
++}
++
++static VideoClock gVideoClock;
++static void setCoreClock(uint32_t mhz);
++static inline void vpuNoteFrameLocked(uint32_t width, uint32_t height)
++{
++    if (!medionVideo(2)) {
++        gVideoClock.open();
++    } else {
++        bool encoding = false;
++        for (uint32_t i = 0; i < kMaxSessions; ++i) encoding = encoding || gVpu.sess[i].active;
++        uint64_t ns = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++        gVideoClock.frame(ns, static_cast<uint64_t>(width) * height, encoding);
++    }
++    setCoreClock(gVideoClock.mhz);
++}
++static inline void vpuClockTopLocked()
++{
++    gVideoClock.open();
++    setCoreClock(VideoClock::kTop);
++}
++
+ static inline void vpuSyncBwFloor(bool &flag, bool want)
+ {
+     if (flag == want) return;
+@@ -562,6 +601,9 @@ static bool voteRpmhVideoRails(bool enable)
+     }
+ 
+     X1ERpmhLockGuard rpmhGuard; // the camera and both DSPs use the same command set
++    if (hasMxc && medionVideo(1) && rpmhGuard.locked &&
++        __atomic_load_n(&rpmhGuard.shared->mxcUsers, __ATOMIC_ACQUIRE) == 0u)     // one vote for all of them: theirs is the top
++        (void)qcom_rpmh_level_index(&mxc, kMedionMxcLevel, &mxcIdx);
+     gMedionRailsRaised = true;
+     constexpr unsigned kTcs = 1u;
+     const QcomRscLayout layout = qcom_rsc_layout(rscW.rd32(0x00u));
+@@ -826,6 +868,26 @@ static bool powerOffVpuLocked(uint32_t *outMvs0cGdsc, uint32_t *outMvs0Gdsc)
+     return collapsedOk;
+ }
+ 
++static bool gClockRefused; // until the next power-up, which takes the PLL through reset
++
++/* Changes the running PLL without a pause for the decoder, as Linux does with this type (Lucid Evo): new divider, then latch.
++ * From arc's Acer branch of Snapdragon-Hackintosh (f5d6a58, 43467f7). */
++static bool latchPll(uint32_t hz)
++{
++    const uint32_t xo = 19200000u, mode = kVccPll0 + kPllMode, latch = 1u << 14, taken = 1u << 13, locked = 1u << 31;
++    gVpu.vcc.upd32(kVccPll0 + kPllLVal, 0xffffu, hz / xo);
++    gVpu.vcc.wr32(kVccPll0 + kPllAlpha, static_cast<uint32_t>((static_cast<uint64_t>(hz % xo) << 16) / xo));
++    gVpu.vcc.upd32(mode, latch, latch);
++    IODelay(1);
++    bool ok = gVpu.vcc.rd32(mode) & taken;
++    gVpu.vcc.upd32(mode, latch, 0u);
++    for (unsigned i = 0; ok && !(gVpu.vcc.rd32(mode) & locked); ++i) {
++        IODelay(1);
++        ok = i < 200u;
++    }
++    return ok;
++}
++
+ static bool bringUpClocksAndPower(uint32_t pllHz)
+ {
+     if (gVpu.clocksUp) return true;
+@@ -859,6 +921,8 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
+                                 (gVpu.vcc.rd32(kVccPll0 + kPllMode) & 1u) != 0u &&
+                                 (gVpu.vcc.rd32(kVccPll0 + kPllMode) & (1u << 31)) != 0u);
+     if (!alreadyLocked) {
++        /* The PLL takes the divider when it leaves reset or by the latch of latchPll(). Stopped alone, it goes on with the last one. */
++        gVpu.vcc.upd32(kVccPll0 + kPllMode, (1u << 2), 0u);
+         const uint32_t calLVal = lVal | (0x44u << 16) | (0x44u << 24);
+         gVpu.vcc.wr32(kVccPll0 + kPllLVal,      calLVal);
+         gVpu.vcc.wr32(kVccPll0 + kPllAlpha,     alpha);
+@@ -920,6 +984,9 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
+         }
+         gVpu.vcc.upd32(kVccPll0 + kPllUserCtl, 7u, 7u); /* OUT_MASK */
+         gVpu.vcc.upd32(kVccPll0 + kPllMode, 1u, 1u);    /* OUTCTRL = 1 */
++    } else if (!latchPll(pllHz)) {
++        IOLog("[x1e-vpu33] running PLL0 did not take %u Hz\n", pllHz);
++        return false;
+     }
+ 
+     /* video_cc_mvs0_clk_src RCG: force ROOT_EN, select parent 1 (PLL0_OUT_MAIN), hid_div=1 */
+@@ -944,6 +1011,8 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
+     const uint32_t mvs0Div  = (gVpu.vcc.rd32(kVccMvs0Div) & 0xFu) + 1u;
+     const uint32_t mvs0cDiv = (gVpu.vcc.rd32(kVccMvs0cDiv) & 0xFu) + 1u;
+     gVpu.mvs0Mhz = (pllHz / 1000000u) / (mvs0Div ? mvs0Div : 1u);
++    gClockRefused = false;
++    gVideoClock.open();
+ 
+     if (!enableBranch(gVpu.vcc, kVccMvs0cCbcr, false)) {
+         IOLog("[x1e-vpu33] MVS0C CBCR halt timeout cbcr=%#x\n", gVpu.vcc.rd32(kVccMvs0cCbcr));
+@@ -961,8 +1030,7 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
+     gVpu.vcc.upd32(kVccMvs0Cbcr, (1u << 1), (1u << 1)); /* HW_CTL (videocc-sm8550 video_cc_mvs0_clk hwcg bit 1) */
+     (void)enableBranch(gVpu.vcc, kVccMvs0ShiftCbcr, true);
+     /* Only mask A2H + A2HWD bits (preserve other wrapper bits instead of writing 0xFFFFFFFF) */
+-    const uint32_t rawMask = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
+-    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, rawMask | X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD);
++    const uint32_t rawMask = maskIntrLocked();
+     gVpu.vpu.wr32(X1E_VPU_CORE_CLK_CFG, 0u); /* CORE_CLK_RUN (preset before PAS auth) */
+ 
+     gVpu.clocksUp = true;
+@@ -976,6 +1044,17 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
+     return true;
+ }
+ 
++static void setCoreClock(uint32_t mhz)
++{
++    if (gClockRefused || !gVpu.clocksUp || !gVpu.vcc.va || mhz == gVpu.mvs0Mhz) return;
++    if (latchPll(mhz >= 481u ? kMaxOppPllHz : mhz >= 366u ? kMidOppPllHz : kBootOppPllHz)) {
++        gVpu.mvs0Mhz = mhz;
++    } else {
++        gClockRefused = true;
++        IOLog("[x1e-vpu33] clock change to %u MHz not taken, mode %#x\n", mhz, gVpu.vcc.rd32(kVccPll0 + kPllMode));
++    }
++}
++
+ static bool bringUpClocksWithFallback()
+ {
+     static constexpr uint32_t kOppTable[] = { kMaxOppPllHz, kMidOppPllHz, kBootOppPllHz };
+@@ -1456,8 +1535,7 @@ static int dumpPreCtrlInitLocked()
+         if (rc != 0) return rc;
+     }
+ 
+-    const uint32_t rawMask = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
+-    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, rawMask | X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD);
++    (void)maskIntrLocked();
+     gVpu.vpu.wr32(X1E_VPU_CORE_CLK_CFG, 0u); /* CORE_CLK_RUN */
+ 
+     gVpu.vpu.wr32(X1E_VPU_UC_REGION_ADDR, gVpu.qctx.base_iova);
+@@ -1502,8 +1580,7 @@ static int triggerCtrlInitLocked()
+     }
+ 
+     /* Only mask A2H + A2HWD bits in polling mode (preserve remaining wrapper bits) */
+-    const uint32_t rawMask = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
+-    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, rawMask | X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD);
++    (void)maskIntrLocked();
+     gVpu.vpu.wr32(X1E_VPU_CORE_CLK_CFG, 0u); /* CORE_CLK_RUN */
+ 
+     gVpu.vpu.wr32(X1E_VPU_UC_REGION_ADDR, gVpu.qctx.base_iova);
+@@ -1637,6 +1714,49 @@ static void mboxUnregisterLocked(uint32_t sid)
+     }
+ }
+ 
++/* GIC SPI 174. The firmware raises it for each message, as rx_req in the queue header asks. The handler leaves the block alone,
++ * which may be without power once the lock is free: it masks the line and wakes whoever waits, and the next wait unmasks it. The
++ * line drops when dispatchHfiOnceLocked() clears A2H. From arc's Acer branch of Snapdragon-Hackintosh (21117ae). */
++static constexpr uint32_t kVpuIntid = 32u + 174u;
++static uint8_t gVpuEvent;
++static uint32_t gVpuWaiters;            /* under gVpu.lock */
++static volatile uint32_t gVpuIrqs;
++
++static void vpuIrq(void *)
++{
++    (void)armcpu_spi_set_enabled(kVpuIntid, false);
++    __atomic_add_fetch(&gVpuIrqs, 1u, __ATOMIC_RELAXED);
++    thread_wakeup(reinterpret_cast<event_t>(&gVpuEvent));
++}
++
++static bool messageIrqLocked()
++{
++    if (!gVpuIrqTried && gVpu.clocksUp) {
++        gVpuIrqTried = true;
++        uint32_t readback = 0;
++        uint64_t router = 0;
++        const IOReturn rc = armcpu_spi_attach(kVpuIntid, false, vpuIrq, nullptr, &readback, &router);
++        gVpuIrqOn = rc == kIOReturnSuccess;
++        if (gVpuIrqOn) (void)armcpu_spi_set_enabled(kVpuIntid, false);
++        (void)maskIntrLocked();
++        IOLog("[x1e-vpu33] message interrupt %s rc=%#x\n", gVpuIrqOn ? "on" : "not available, polling", rc);
++    }
++    return gVpuIrqOn;
++}
++
++/* Gives up the lock until a message may have come, or until the deadline. The wait is armed before the line is, so an interrupt
++ * in between is not lost. Nobody waiting: the line is off, also while the block has no power. */
++static void waitMessageLocked(uint64_t until)
++{
++    ++gVpuWaiters;
++    assert_wait_deadline(reinterpret_cast<event_t>(&gVpuEvent), THREAD_UNINT, until);
++    if (gVpuIrqOn) (void)armcpu_spi_set_enabled(kVpuIntid, true);
++    IOLockUnlock(gVpu.lock);
++    thread_block(THREAD_CONTINUE_NULL);
++    IOLockLock(gVpu.lock);
++    if (--gVpuWaiters == 0u && gVpuIrqOn) (void)armcpu_spi_set_enabled(kVpuIntid, false);
++}
++
+ static void mboxPushLocked(EngineState::HfiMailbox &mb, const uint8_t *raw, uint32_t len)
+ {
+     if (!mb.ring || len == 0u || len > X1E_HFI_MAX_PKT_BYTES) return;
+@@ -1721,6 +1841,7 @@ static int dispatchHfiOnceLocked()
+ 
+         if (auto *mb = mboxFindOrAllocLocked(hdr.session_id, hdr.session_id == 0u)) {
+             mboxPushLocked(*mb, raw, len);
++            if (gVpuWaiters) thread_wakeup(reinterpret_cast<event_t>(&gVpuEvent)); /* it may be another session's */
+         } else {
+             IOLog("[x1e-vpu33] orphan HFI msg sid=%#x len=%u\n", hdr.session_id, len);
+         }
+@@ -2254,6 +2375,7 @@ static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
+     }
+ 
+     s.active = true;
++    vpuClockTopLocked();
+     vpuSyncBwFloor(s.bwVoted, true);
+     outSlot = slot;
+     IOLog("[x1e-vpu33] Session opened slot=%u sid=%#x %ux%u %s %ufps br=%u qp=%u[%u..%u]\n",
+@@ -3104,12 +3226,12 @@ static inline void formatStatus(char *buf, size_t cap)
+     const uint64_t f = p->encFrames;
+     const uint32_t avgUs = f ? static_cast<uint32_t>(p->encTotalUs / f) : 0u;
+     snprintf(buf, cap,
+-             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u direct=%llu copied=%llu idleMs=%u idleOff=%u idleFail=%u idleTrip=%u [%s]",
++             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u irq=%u direct=%llu copied=%llu idleMs=%u idleOff=%u idleFail=%u idleTrip=%u [%s]",
+              p->stage, p->lastErr, p->smmuBank, p->mvs0Mhz, p->ctrlStatus, p->sysErrCode,
+              __atomic_load_n(&p->resetCount, __ATOMIC_RELAXED),
+              p->fwVersion[0] ? p->fwVersion : "-",
+              (unsigned long long)f, avgUs, p->lastEncUs, p->lastEncSz,
+-             p->selfTestOk, (unsigned long long)p->decFrames, p->decSelfTestOk,
++             p->selfTestOk, (unsigned long long)p->decFrames, p->decSelfTestOk, gVpuIrqs,
+              (unsigned long long)p->decDirect, (unsigned long long)p->decCopied,
+              p->idleTimeoutMs, p->idleCollapseCount, p->idleCollapseFails,
+              p->idleTripped ? 1u : 0u,
+diff --git a/tools/stage1-kc/native-video/test_video_clock.cpp b/tools/stage1-kc/native-video/test_video_clock.cpp
+new file mode 100644
+index 0000000..08e1dbf
+--- /dev/null
++++ b/tools/stage1-kc/native-video/test_video_clock.cpp
+@@ -0,0 +1,23 @@
++#include "X1EVideoClock.h"
++#include <cstdio>
++using x1e_vpu33::VideoClock;
++static int bad = 0;
++#define CK(c) do { if (!(c)) { bad++; printf("WRONG line %d: %s\n", __LINE__, #c); } } while (0)
++static uint64_t now = 5;
++static uint32_t play(VideoClock &c, uint32_t w, uint32_t h, double fps, double secs, double *upAfter = nullptr, uint32_t level = 0) {
++    uint32_t r = c.mhz; const uint64_t t0 = now;
++    for (int i = 0; i < int(fps * secs); i++) { now += uint64_t(1e9 / fps); r = c.frame(now, uint64_t(w) * h, false); if (upAfter && r >= level && *upAfter < 0) *upAfter = (now - t0) / 1e9; }
++    return r;
++}
++int main() {
++    VideoClock c;
++    CK(play(c, 1920, 1080, 30, 0.9) == 481); CK(play(c, 1920, 1080, 30, 1.0) == 192); CK(play(c, 1920, 1080, 60, 3) == 192);
++    double up = -1; CK(play(c, 1920, 1080, 250, 3, &up, 366) == 366); CK(up > 0 && up < 0.6);             // same size, much faster
++    up = -1; CK(play(c, 3840, 2160, 60, 0.1, &up, 481) == 481); CK(up < 0.02);                            // larger pictures: at once
++    CK(play(c, 3840, 2160, 60, 3) == 366); CK(play(c, 3840, 2160, 30, 3) == 192);
++    up = -1; CK(play(c, 3840, 2160, 120, 2, &up, 481) == 481); CK(up < 0.6);
++    CK(play(c, 1920, 1080, 30, 3) == 192); CK(c.frame(now += 33000000, 1920 * 1080, true) == 481); CK(play(c, 1920, 1080, 30, 0.9) == 481); CK(play(c, 1920, 1080, 30, 2) == 192);
++    c.open(); CK(c.mhz == 481); CK(play(c, 1920, 1080, 24, 3) == 192);
++    now += 9000000000ULL; CK(play(c, 1920, 1080, 30, 3) == 192);
++    printf(bad ? "%d WRONG\n" : "video clock: all ok\n", bad); return bad != 0;
++}

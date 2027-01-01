@@ -29,6 +29,26 @@ Applied by `scripts/build/apply-patches.sh` to fixed versions: Snapdragon-Hackin
 | 0021 sleep, USB and lid | USB alone needed 2 W; sleep had to be started by hand | Links to U3, PHYs suspend, empty USB-C off. Sleep is on a minute after the start | `debug.x1e_sleep_enable=0` |
 | 0022 mice behind the hub | The right USB-A port never saw a mouse; the hub was sometimes missing after waking | Low speed devices are handled too (Apple counts speeds from 0), a suspended hub port is woken before asking again | none |
 | 0023 sleep, supplies | 1.7 W asleep, because the chip's main supplies stayed on | Last votes withdrawn, SSD without supply in deep sleep. Needs kernel/0005 | `debug.x1e_collapse=0`, `debug.medion_ssd_off=0` |
+| 0024 SSD answers | After a timeout, a late answer could complete the wrong command: wrong data without an error | Answers count only for their own number. A silent SSD is stopped, started again and asked once more | |
+| 0025 stability | Waiting times and barriers were missing because `;` starts a comment in this assembler | Upstream fixes, with kernel/0006 and ath12kwifi/0004 | |
+| 0026 memory and graphics | Top memory speed for every video and every pointer movement | On battery they follow the real load | `debug.medion_lean=0` |
+| 0027 video unit | | Its supply and clock by load. Saved nothing, so **off** | `debug.medion_video` |
+| 0028 one cluster | | Light work on four cores. Saved nothing, so **off** | `debug.medion_core_span` |
+| 0029 empty USB ports | A thread looked every 5 ms, empty ports stayed awake | Looks only after something happened; empty ports rest | `debug.medion_usb_poll=0`, `debug.medion_usb_rest=0` |
+| 0030 picture | Rare wrong or late pictures | Upstream #137, #138, #145 | `x1e-gpu-raw=0` |
+| 0031 sound worker | Woke up every 3 ms in silence | 20 ms while nothing plays. Idea from #131 | `debug.medion_sound_idle=0` |
+| 0032 AirDrop radio | On all the time | Only on demand. AirDrop itself is not tested | `debug.x1e_wifi_awdl_idle_ps=0` |
+| 0033 read-out | | Shows the memory speed; the graphics clock thread naps | |
+| 0034 taps | Two slow taps became a double click | Keeps the pauses. By JohnWJ-co | |
+| 0035 Wi-Fi list | macOS did not hear about scan results and link quality | Upstream work of several people. Network names no longer appear in the log | `debug.medion_wifi_extra=0` |
+| 0036 SMB, NFS | Network shares were left out | Kept. Not tested with a real share. By JohnWJ-co | |
+| 0037 settings | Every program could change driver settings | Only root. After yimingy72 | |
+| 0038 USB 3 reading | Reads were slow on the Yoga | Receive threshold. By Dr_Black | `debug.medion_usb_rx=0` |
+| 0039 sound delay | macOS got a wrong delay for the speakers | The real one. By JohnWJ-co | |
+| 0040 broadcasts | | Switch and counter for ath12kwifi/0005 | `debug.medion_wifi_group=0` |
+| 0041 Bluetooth after sleep | Bluetooth was sometimes dead after waking | The chip may fall asleep unheard. Now it is woken before the first command, and started again if it stays silent | |
+| 0042 after measuring | The resting webcam did not come back after sleep | The webcam never rests. Sets the defaults named above | |
+| 0043 light sensor | The brightness changed by itself: 95 to 60 % after the start, 28 % after sleep | macOS was told about a light sensor that this laptop does not have and that always said 200 lux. Now it is announced after a first real reading | |
 
 ### The webcam, three causes in a row
 
@@ -72,6 +92,14 @@ The refused filter commands `0xFCE9` ([#40](https://github.com/sqlsec/Snapdragon
 - **0003** Light and deep sleep: cores off through PSCI, wake by lid, key, power button or timer. From [host2318's branch](https://github.com/host2318/Snapdragon-Hackintosh/tree/yoga-x1p64-eco) for the Yoga, adapted to this kernel, plus the step from light to deep sleep when the lid is closed. Applied after `fix-armcpu-irq-order.py`.
 - **0004** Builds `nullfs` into the kernel. macOS uses it to run apps from the Downloads folder in isolation; without it the Spotify installer fails with error -36.
 - **0005** In deep sleep the kernel withdraws all votes for clocks, buses and supplies, so that the chip can switch its core and memory supplies off. Method from [nwjq's branch for the Acer](https://github.com/nwjq/Snapdragon-Hackintosh/tree/acer/sfa14-11). Needs patch 0023.
+- **0006** Upstream fixes: real waiting time after a kernel panic, barriers before firmware calls.
+- **0007** Large memory areas start at round addresses. By liang1228. Switch: `debug.x1e_mmap_large_align`.
+- **0008** Only root can change the sleep settings.
+- **0009** Freed memory is handed back in one pass. By JohnWJ-co. Switch: `debug.x1e_batch_refmod`.
+
+We also tried upstream's fast clock reads (88291ec): 36 ns instead of 277 ns, but 1 to 3 readings in a million went backwards between cores here. Left out.
+
+The start menu no longer blocks `dasd`, so Spotlight, Photos and other background work of macOS run again. Expect some activity in the first days.
 
 ## `ath12kwifi/`
 
@@ -81,15 +109,20 @@ The refused filter commands `0xFCE9` ([#40](https://github.com/sqlsec/Snapdragon
 
 **0003** Tells the Wi-Fi firmware about the sleep and waits for its answer, as Linux does. Without this the connection was lost after some sleeps.
 
+**0004** Upstream fixes for memory handling (#31). **0005** Accepts broadcasts that the access point held back while the chip dozed ([#27](https://github.com/UniXNU/Ath12kWifi/pull/27)). **0006, 0007** Scan priority, and AirDrop's interface stops first when the radio is needed elsewhere; both by Tinnci.
+
 ## `nativemetal/`
 
 - **0001** Shaders for old macOS versions keep their function names in a separate table (`VALUE_SYMTAB`) that the driver skipped. Telegram crashed at start; 82 of its 82 shaders compile now, before 0.
   Newer NativeMetal and Snapdragon-Hackintosh (#125) have their own fix, so drop this patch when you update them. Update both together: the project pins a NativeMetal version. Not tested here yet.
 - **0002** The driver's half of patch 0008.
+- **0003** For the newer driver of Snapdragon-Hackintosh `e1ce8a0`, in daily use here: protected surfaces as in 0002, and the window server keeps at most 256 MB of unused surfaces. It **replaces 0001 and 0002** and belongs on the finished `NativeAdrenoMetalV2.mm`.
 
 ## `macos-droidvm/`
 
 **0001** The kernel file has fixed gaps for driver data. The first gap that fits is not the best one: with best fit there is room for one more module. If the build says `no room for a ... native kext __DATA`, make a static buffer smaller.
+
+**0002** Reserves less for the NPU driver, whose data is small since patch 0036.
 
 ## Upstream
 

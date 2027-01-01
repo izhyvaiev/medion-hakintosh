@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 22:45:38 +0000
+Subject: [PATCH] power: on battery light work stays on the first cluster
+
+debug.medion_core_span. All cores return after 14 ms of real load. Idea: arc's Acer branch (7b21884, MIT).
+---
+ tools/stage1-kc/native-display/X1ECoreSpan.h  | 27 ++++++++++++++
+ .../native-display/X1EGopDisplay.cpp          | 35 +++++++++++++++++++
+ .../native-display/test_core_span.cpp         | 17 +++++++++
+ 3 files changed, 79 insertions(+)
+ create mode 100644 tools/stage1-kc/native-display/X1ECoreSpan.h
+ create mode 100644 tools/stage1-kc/native-display/test_core_span.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1ECoreSpan.h b/tools/stage1-kc/native-display/X1ECoreSpan.h
+new file mode 100644
+index 0000000..fda5279
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1ECoreSpan.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: MIT
++// Which cores the scheduler may use on battery. The three clusters are alike, and each takes power for every time it wakes; a
++// frame passes through threads that the scheduler spreads over all of them. The first cluster alone is enough for a light load.
++// Idea, limits and measurements (-0.35 to -0.4 W at 120 Hz): arc's Acer branch of Snapdragon-Hackintosh (7b21884, MIT).
++// Pure logic, see test_core_span.cpp. The scheduler's own failsafe brings all cores back if a real-time thread hogs one.
++#pragma once
++#include <stdint.h>
++
++namespace x1e_saver {
++struct CoreSpan {
++    static constexpr uint32_t kAll = 0xfffu, kFirst = 0x00fu;
++    static constexpr uint32_t kFullPct = 300u, kCalmPct = 160u;                 // 100 is one core
++    static constexpr uint64_t kFullNs = 14000000ULL, kCalmNs = 100000000ULL;
++    uint32_t cores = kAll;
++    uint64_t highNs = 0u, lowNs = 0u;
++    // busyPct: all cores together since the last call, elapsedNs ago
++    uint32_t step(bool on, uint32_t busyPct, uint64_t elapsedNs)
++    {
++        if (!on) { cores = kAll; highNs = lowNs = 0u; return cores; }
++        highNs = busyPct >= kFullPct ? highNs + elapsedNs : 0u;
++        lowNs = busyPct < kCalmPct ? lowNs + elapsedNs : 0u;
++        if (highNs >= kFullNs) cores = kAll;
++        else if (lowNs >= kCalmNs) cores = kFirst;
++        return cores;
++    }
++};
++}
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 9884c04..7f5fb26 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -42,6 +42,7 @@
+ #include "X1EDpuPcc.h"
+ #include "X1EDpu10Bit.h"
+ #include "X1ECpuFreq.h"
++#include "X1ECoreSpan.h"
+ #include "X1ESaver.h"
+ #include "X1ELid.h"
+ #include "X1EMemlat.h"
+@@ -2382,11 +2383,33 @@ static x1e_saver::Cluster gX1ESaverClusters[3] = {};
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_saver, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int *>(&gX1ESaver), 0,
+                   sysctl_handle_int, "I", "CPU clock by real load: 0 off, 1 always, 2 on battery");
+ 
++extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
++static volatile int gMedionCoreSpan = 1;
++static uint32_t gMedionCores = x1e_saver::CoreSpan::kAll, gMedionCoreChanges = 0;
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_core_span, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int *>(&gMedionCoreSpan), 0,
++                  sysctl_handle_int, "I", "on battery keep a light load on the first processor cluster");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_core_changes, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &gMedionCoreChanges, 0,
++                  sysctl_handle_int, "IU", "times the processor clusters in use changed");
++static void medionUseCores(uint32_t cores)
++{
++    if (!gX1ECpuFreqLock) return;
++    IOLockLock(gX1ECpuFreqLock);
++    if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0) cores = x1e_saver::CoreSpan::kAll;    // a tick that was late
++    if (gMedionCores != cores) {
++        gMedionCores = cores;
++        sched_perfcontrol_update_recommended_cores(cores);
++        ++gMedionCoreChanges;
++    }
++    IOLockUnlock(gX1ECpuFreqLock);
++}
++
+ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+ {
+     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
+         return;
+     int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
++    if (gov != 3)
++        medionUseCores(x1e_saver::CoreSpan::kAll);
+     if (gov == 0)
+         return;
+ 
+@@ -2479,6 +2502,13 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+                 __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
+ 
+             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
++            static x1e_saver::CoreSpan span;
++            static uint64_t spanAt = 0;
++            uint64_t spanNs = 0;
++            if (spanAt && sampleTime > spanAt) absolutetime_to_nanoseconds(sampleTime - spanAt, &spanNs);
++            spanAt = sampleTime;
++            if (spanNs > 50000000ULL) spanNs = 0;       // the first tick after a sleep says nothing
++            medionUseCores(span.step(saver && __atomic_load_n(&gMedionCoreSpan, __ATOMIC_RELAXED) != 0, totalBusyPct, spanNs));
+             uint32_t busiestCluster = 0u;
+             if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
+             if (sumU[2] > sumU[busiestCluster]) busiestCluster = 2u;
+@@ -5126,6 +5156,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, medion_video, CTLTYPE_INT | CTLFLAG_RW | CTL
+         x1eInvalidateReservedPan();
+ #endif
+         if (gX1ECpuFreqReady)
++        medionUseCores(x1e_saver::CoreSpan::kAll);
+             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
+         medionRetimerSleep();
+         medionRestEnter();
+@@ -5205,6 +5236,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_saver);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
++    sysctl_register_oid(&sysctl__debug_medion_core_span);
++    sysctl_register_oid(&sysctl__debug_medion_core_changes);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
+     sysctl_register_oid(&sysctl__debug_x1e_surface_fence);
+     sysctl_register_oid(&sysctl__debug_x1e_vbl_log);
+@@ -5764,6 +5797,8 @@ void XnuDisplay::stop(IOService *provider)
+             sysctl_unregister_oid(&sysctl__debug_x1e_saver);
+             sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
+             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
++            sysctl_unregister_oid(&sysctl__debug_medion_core_span);
++            sysctl_unregister_oid(&sysctl__debug_medion_core_changes);
+             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+             if (gX1ELidSysctlRegistered) {
+                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
+diff --git a/tools/stage1-kc/native-display/test_core_span.cpp b/tools/stage1-kc/native-display/test_core_span.cpp
+new file mode 100644
+index 0000000..3f4419c
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_core_span.cpp
+@@ -0,0 +1,17 @@
++#include "X1ECoreSpan.h"
++#include <cstdio>
++using S = x1e_saver::CoreSpan;
++static int bad = 0;
++#define CK(c) do { if (!(c)) { bad++; printf("WRONG line %d: %s\n", __LINE__, #c); } } while (0)
++int main() {
++    const uint64_t ms = 1000000; S s;
++    for (int i = 0; i < 6; i++) CK(s.step(true, 110, 16 * ms) == S::kAll);
++    CK(s.step(true, 110, 16 * ms) == S::kFirst); CK(s.step(true, 299, 500 * ms) == S::kFirst);      // in between: stays
++    CK(s.step(true, 380, 8 * ms) == S::kFirst); CK(s.step(true, 380, 8 * ms) == S::kAll);           // two fast ticks or one normal one
++    for (int i = 0; i < 50; i++) CK(s.step(true, i % 5 ? 60 : 200, 16 * ms) == S::kAll);            // never calm for long
++    for (int i = 0; i < 9; i++) s.step(true, 50, 16 * ms);
++    CK(s.cores == S::kFirst && s.step(true, 400, 16 * ms) == S::kAll);
++    for (int i = 0; i < 9; i++) s.step(true, 50, 16 * ms);
++    CK(s.cores == S::kFirst && s.step(false, 50, 16 * ms) == S::kAll && s.step(true, 50, 16 * ms) == S::kAll);
++    printf(bad ? "%d WRONG\n" : "core span: all ok\n", bad); return bad != 0;
++}

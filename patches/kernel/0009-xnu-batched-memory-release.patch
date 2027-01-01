@@ -1,0 +1,120 @@
+xnu: clear the used and changed bits of a range in one pass
+
+Snapdragon-Hackintosh fc30455 by JohnWJ-co. Medion: switch debug.x1e_batch_refmod (1).
+---
+
+--- a/xnu/bsd/dev/arm64/sysctl.c
++++ b/xnu/bsd/dev/arm64/sysctl.c
+@@ -580,6 +580,12 @@
+     0, 0, sysctl_debug_x1e_sleep_max, "I",
+     "X1E80100 S2Idle auto-wake timeout seconds for testing (0=disabled)");
+ 
++/* Batched refmod clear (pmap.c): 1 on, 0 page by page. */
++extern int x1e_batch_refmod;
++
++SYSCTL_INT(_debug, OID_AUTO, x1e_batch_refmod, CTLFLAG_RW | CTLFLAG_LOCKED, &x1e_batch_refmod, 0,
++    "freed memory is handed back in one pass instead of page by page (0/1)");
++
+ /* medion-deep */
+ extern uint32_t x1e_sleep_get_pd_mode(void);
+ extern int      x1e_sleep_set_pd_mode(uint32_t mode);
+--- a/xnu/osfmk/arm/pmap/pmap.c
++++ b/xnu/osfmk/arm/pmap/pmap.c
+@@ -1150,6 +1150,16 @@
+ 	void *arg), PHYS_ATTRIBUTE_CLEAR_INDEX);
+ 
+ #if __ARM_RANGE_TLBI__
++#if defined(BCM2837)
++/* Set by pmap_bootstrap from ID_AA64ISAR0_EL1.TLB: the CPU has the range TLBI instructions. */
++static SECURITY_READ_ONLY_LATE(bool) x1e_range_tlbi_available = false;
++/*
++ * One broadcast range TLBI and its DSB take 3.8 us (cores busy) to 6.2 us (idle) on Oryon whatever the range; one page at a
++ * time is 0.04 to 0.06 us per page. Measured break-even: about 100 pages of 4 KiB.
++ */
++#define X1E_RANGE_TLBI_MIN_PAGES 128
++int x1e_batch_refmod = 1;
++#endif /* defined(BCM2837) */
+ PMAP_SUPPORT_PROTOTYPES(
+ 	vm_map_address_t,
+ 	phys_attribute_clear_range, (pmap_t pmap,
+@@ -2262,6 +2272,9 @@
+ 
+ #if defined(__arm64__)
+ 	arm64_icache_check_cpu_ctr();
++#if __ARM_RANGE_TLBI__ && defined(BCM2837)
++	x1e_range_tlbi_available = ((__builtin_arm_rsr64("ID_AA64ISAR0_EL1") >> 56) & 0xf) >= 2;
++#endif /* __ARM_RANGE_TLBI__ && defined(BCM2837) */
+ 	{
+ 		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+ 		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%u icache_pipt_state=%d\n",
+@@ -4780,7 +4793,7 @@
+ 	 * and will not be protected by the ASID.  It should also be cheaper to flush the
+ 	 * entire local TLB rather than to do a broadcast MMU flush by VA region. */
+ 	if (__improbable(do_shared_region_flush)) {
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* the overlap described below is only known to be acceptable on Apple SoCs */
+ 		uint64_t page_shift_prev = pt_attr_leaf_shift(last_nested_pmap_attr);
+ 		vm_map_offset_t npages_prev = last_nested_region_size >> page_shift_prev;
+ 
+@@ -7524,6 +7537,17 @@
+ 	}
+ 	pmap_unlock(pmap, PMAP_LOCK_SHARED);
+ 	if (flush_range.ptfr_flush_needed) {
++#if defined(BCM2837)
++		const uint64_t page_shift = pt_attr_leaf_shift(pt_attr);
++		const uint64_t npages = (end - start) >> page_shift;
++
++		if (x1e_range_tlbi_available && (pmap->type != PMAP_TYPE_NESTED) &&
++		    (npages >= X1E_RANGE_TLBI_MIN_PAGES) && (npages <= ARM64_TLB_RANGE_MAX_PAGES)) {
++			flush_mmu_tlb_range_async(generate_rtlbi_param((ppnum_t)npages, pmap->hw_asid, start, page_shift), true, false);
++			sync_tlb_flush();
++			return va;
++		}
++#endif /* defined(BCM2837) */
+ 		pmap_get_pt_ops(pmap)->flush_tlb_region_async(
+ 			flush_range.ptfr_start,
+ 			flush_range.ptfr_end - flush_range.ptfr_start,
+@@ -7773,6 +7797,11 @@
+ {
+ #if __ARM_RANGE_TLBI__
+ 	unsigned int    bits;
++#if defined(BCM2837)
++	if (!x1e_batch_refmod) {
++		return false;           /* debug.x1e_batch_refmod=0: page by page, as without __ARM_RANGE_TLBI__ */
++	}
++#endif /* defined(BCM2837) */
+ 	bits = pmap_clear_refmod_mask_to_modified_bits(mask);
+ 	phys_attribute_clear_range(pmap, start, end, bits, options);
+ 	return true;
+@@ -10621,7 +10650,7 @@
+  * an ARM small page (4K).
+  */
+ 
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* X1E_RANGE_TLBI_MIN_PAGES */
+ #define ARM64_RANGE_TLB_FLUSH_THRESHOLD (ARM64_TLB_RANGE_MIN_PAGES - 1)
+ #define ARM64_FULL_TLB_FLUSH_THRESHOLD  ARM64_TLB_RANGE_MAX_PAGES
+ #else
+@@ -10659,7 +10688,7 @@
+ 		}
+ 		return;
+ 	}
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* X1E_RANGE_TLBI_MIN_PAGES */
+ 	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
+ 		/**
+ 		 * Note that casting npages to 32 bits here is always safe thanks to
+--- a/xnu/pexpert/pexpert/arm64/BCM2837.h
++++ b/xnu/pexpert/pexpert/arm64/BCM2837.h
+@@ -23,6 +23,11 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++/*
++ * X1E (Oryon): builds the batched refmod clear, pmap_clear_refmod_range_options. The range TLBIs that come with it are
++ * slow on this CPU, so pmap.c keeps the per-page and per-ASID ones everywhere else.
++ */
++#define __ARM_RANGE_TLBI__        1
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN

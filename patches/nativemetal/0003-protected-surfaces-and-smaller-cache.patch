@@ -1,0 +1,89 @@
+metal: protected surfaces; less memory for the idle surface cache of WindowServer
+
+For the finished NativeAdrenoMetalV2.mm, after the generator of tools/stage4-native-metal at Snapdragon-Hackintosh e1ce8a0
+(NativeMetal f884d7ea, Mesa 85fda3b3640). Replaces nativemetal/0002; 0001 is not needed with that version. Cache limit 256 instead of 512 MiB.
+---
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -1523,6 +1523,19 @@
+             mode == NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
+ }
+ 
++// A protected IOSurface is imported by number (top 16 bits 0x00A5), not by address: never let that reach CPU code.
++// The macros cover every call below, also those added by the generator.
++static inline int32_t nm_v2_scrub_view(int32_t rc, NmV2ResourceInfo *info) {
++    if (info && ((uint64_t)(uintptr_t)info->cpu_ptr >> 48) == 0x00A5ULL) info->cpu_ptr = nullptr;
++    return rc;
++}
++static inline NmV2ResourceInfo *nm_v2_last_arg(NmV2ResourceInfo *info) { return info; }
++template <typename T, typename... R> static inline NmV2ResourceInfo *nm_v2_last_arg(const T &, R... rest) { return nm_v2_last_arg(rest...); }
++#define nm_v2_resource_create_view(...) nm_v2_scrub_view((nm_v2_resource_create_view)(__VA_ARGS__), nm_v2_last_arg(__VA_ARGS__))
++#define nm_v2_resource_create_view_with_layout(...) \
++    nm_v2_scrub_view((nm_v2_resource_create_view_with_layout)(__VA_ARGS__), nm_v2_last_arg(__VA_ARGS__))
++#define nm_v2_resource_alloc_ex(...) nm_v2_scrub_view((nm_v2_resource_alloc_ex)(__VA_ARGS__), nm_v2_last_arg(__VA_ARGS__))
++
+ static inline BOOL nm_v2_iosurface_is_non_volatile(IOSurfaceRef surf) {
+     if (!surf) return NO;
+     uint32_t state = kIOSurfacePurgeableEmpty;
+@@ -3231,8 +3244,8 @@
+     NMV2IoSurfaceCacheConfig cfg{};
+     if (isWs) {
+         cfg.maxCount = 512u;
+-        cfg.maxBytes = 512ULL * 1024ULL * 1024ULL;
+-        cfg.headroomBytes = 128ULL * 1024ULL * 1024ULL;
++        cfg.maxBytes = 256ULL * 1024ULL * 1024ULL;   // Medion: 512 upstream; imports pin memory
++        cfg.headroomBytes = 64ULL * 1024ULL * 1024ULL;
+         cfg.maxSingleBytes = 128ULL * 1024ULL * 1024ULL;
+         cfg.wsRoShortTtlNs = 2000ULL * 1000ULL * 1000ULL;
+     } else {
+@@ -35228,9 +35241,29 @@
+     } mutableCopy];
+ }
+ 
++// Protected IOSurfaces (DRM video and the frames it is composited into) have no CPU address. WindowServer imports them by
++// number (the kernel accepts that from WindowServer only). Everyone else, and any failure, gets an empty private texture,
++// never the content and never nil: WindowServer aborts the whole session on a nil display texture.
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                  iosurface:(IOSurfaceRef)iosurface
+                                      plane:(NSUInteger)plane {
++    id<MTLTexture> made = [self _nmv2TextureWithDescriptor:desc iosurface:iosurface plane:plane];
++    if (made || !desc || !iosurface || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) return made;
++    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
++    const BOOL hidden = IOSurfaceGetBaseAddress(iosurface) == nullptr && IOSurfaceGetAllocSize(iosurface) > 0;
++    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++    if (!hidden) return nil;
++    MTLTextureDescriptor *d = [desc copy];
++    d.storageMode = MTLStorageModePrivate;
++    if ((uint64_t)d.pixelFormat >= 500u && (uint64_t)d.pixelFormat <= 505u) d.pixelFormat = MTLPixelFormatBGRA8Unorm;
++    nm_v2_oslog_err("protected IOSurface %u: empty texture instead (%lux%lu fmt=%lu)", IOSurfaceGetID(iosurface),
++                    (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat);
++    return [self newTextureWithDescriptor:d];
++}
++
++- (id<MTLTexture>)_nmv2TextureWithDescriptor:(MTLTextureDescriptor *)desc
++                                   iosurface:(IOSurfaceRef)iosurface
++                                       plane:(NSUInteger)plane {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "invalid_args", desc, 0, 0);
+@@ -35282,6 +35315,12 @@
+     size_t plane1Bpr = bindBiPlanarYCbCr ? IOSurfaceGetBytesPerRowOfPlane(iosurface, 1) : 0;
+     size_t plane1Height = bindBiPlanarYCbCr ? IOSurfaceGetHeightOfPlane(iosurface, 1) : 0;
+     const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
++    BOOL byNumber = NO;
++    if (!surfBase && planeCount <= 1 && bpr != 0 && planeHeight != 0 && allocSize != 0 && (uint64_t)allocSize <= UINT32_MAX &&
++        nm_v2_is_window_server_proc() && IOSurfaceGetID(iosurface) != 0u && IOSurfaceGetID(iosurface) <= 0xFFFFu) {
++        byNumber = YES;   // never dereferenced: names the surface to the kernel (X1EAdrenoService BoImport)
++        surfBase = planeBase = (void *)(uintptr_t)((0x00A5ULL << 48) | ((uint64_t)IOSurfaceGetID(iosurface) << 32));
++    }
+     // 'b3a8' (RGB10A8_2P_XR10) reports bpr==0 per plane on macOS 27; compute linear 64B-aligned plane layout.
+     if (bpr == 0 && surfBase && surfFourCC == 0x62336138u /* 'b3a8' */ && planeCount == 2 && plane < 2) {
+         const size_t sw = IOSurfaceGetWidth(iosurface);
+@@ -35456,6 +35495,7 @@
+     }
+ 
+     const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    if (byNumber && p0NeedsShadow) return nil;   // a shadow copy would need the CPU
+     const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+ 
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level

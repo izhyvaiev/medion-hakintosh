@@ -27,6 +27,8 @@ Applied by `scripts/build/apply-patches.sh` to fixed versions: Snapdragon-Hackin
 | 0019 sleep, drivers | The log could hit an SSD queue in use; Wi-Fi dropped after waking | Log only when the queue is free; "on" while on changes nothing. Wi-Fi part from [#113](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/113) | |
 | 0020 sleep, devices | Devices keep running while the cores sleep | Each part gives back clocks and supplies, [sleep.md](sleep.md) | one switch each |
 | 0021 sleep, USB and lid | USB alone needed 2 W; sleep had to be started by hand | Links to U3, PHYs suspend, empty USB-C off. Sleep is on a minute after the start | `debug.x1e_sleep_enable=0` |
+| 0022 mice behind the hub | The right USB-A port never saw a mouse; the hub was sometimes missing after waking | Low speed devices are handled too (Apple counts speeds from 0), a suspended hub port is woken before asking again | none |
+| 0023 sleep, supplies | 1.7 W asleep, because the chip's main supplies stayed on | Last votes withdrawn, SSD without supply in deep sleep. Needs kernel/0005 | `debug.x1e_collapse=0`, `debug.medion_ssd_off=0` |
 
 ### The webcam, three causes in a row
 
@@ -69,12 +71,15 @@ The refused filter commands `0xFCE9` ([#40](https://github.com/sqlsec/Snapdragon
 - **0002** Reads the hardware clock over SPMI. Before, macOS always started on a fixed date.
 - **0003** Light and deep sleep: cores off through PSCI, wake by lid, key, power button or timer. From [host2318's branch](https://github.com/host2318/Snapdragon-Hackintosh/tree/yoga-x1p64-eco) for the Yoga, adapted to this kernel, plus the step from light to deep sleep when the lid is closed. Applied after `fix-armcpu-irq-order.py`.
 - **0004** Builds `nullfs` into the kernel. macOS uses it to run apps from the Downloads folder in isolation; without it the Spotify installer fails with error -36.
+- **0005** In deep sleep the kernel withdraws all votes for clocks, buses and supplies, so that the chip can switch its core and memory supplies off. Method from [nwjq's branch for the Acer](https://github.com/nwjq/Snapdragon-Hackintosh/tree/acer/sfa14-11). Needs patch 0023.
 
 ## `ath12kwifi/`
 
 **0001** Station power save. The switch existed in the Linux stack, but nothing turned it on, and the driver missed the change because the kernel now reports it through another call.
 
 **0002** The Wi-Fi chip rests in its M3 state while the laptop sleeps, and wakes without loading its firmware again. From the same branch as kernel/0003.
+
+**0003** Tells the Wi-Fi firmware about the sleep and waits for its answer, as Linux does. Without this the connection was lost after some sleeps.
 
 ## `nativemetal/`
 

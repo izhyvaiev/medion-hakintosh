@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Fri, 1 Jan 2027 18:07:13 +0000
+Subject: [PATCH] usb: mice behind the internal hub, hub back after waking
+
+The right USB-A port is behind the internal hub. macOS suspends a hub port
+while it still asks the new device who it is, and nobody woke the port:
+
+- Apple's internal speed numbers start at 0 = low speed. The driver took
+  only 1 to 4, so mice and many keyboards were never detected there.
+- After any failed control request the port is now checked, woken and the
+  request sent again. The port may fall asleep between two requests.
+- A USB 2 device on a port of the controller gets 20 ms after its port was
+  woken before the first read. The hub needed that after about every
+  seventh sleep.
+- Hubs behind the hub work the same way (host tests only).
+
+The webcam controller starts anew after a deep sleep, its state does not
+survive. The long USB and webcam trace is off (medionusb::kTrace).
+---
+ tools/stage1-kc/native-audio/X1EAudioEngine.h |  2 +-
+ tools/stage1-kc/native-usb/MedionUsbRest.h    | 74 ++++++++++++++++++-
+ tools/stage1-kc/native-usb/MedionUsbSettle.h  | 47 ++++++++++++
+ tools/stage1-kc/native-usb/X1EHubResume.hpp   | 21 ++++--
+ tools/stage1-kc/native-usb/X1EUsbXhci.cpp     | 43 +++++++----
+ 5 files changed, 160 insertions(+), 27 deletions(-)
+ create mode 100644 tools/stage1-kc/native-usb/MedionUsbSettle.h
+
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index cec828f..b5af71d 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -1652,8 +1652,8 @@ struct JackHw {
+         }
+     }
+     void say(const char *t) { // on the disk before the next step, so a freeze shows where it happened
+-        IOLog("[medion-jack] %s\n", t);
+         if (quiet) return;
++        IOLog("[medion-jack] %s\n", t);
+         x1e_klog_flush_now();
+         ms(20);
+     }
+diff --git a/tools/stage1-kc/native-usb/MedionUsbRest.h b/tools/stage1-kc/native-usb/MedionUsbRest.h
+index 9df44e9..cc1e4d7 100644
+--- a/tools/stage1-kc/native-usb/MedionUsbRest.h
++++ b/tools/stage1-kc/native-usb/MedionUsbRest.h
+@@ -13,6 +13,9 @@
+ //        -> IOPlatformSleepAction (hook) -> asleep -> IOPlatformWakeAction (hook) -> macOS sets RS (beforeCommand)
+ //        -> the existing guardian brings U3 ports back to U0, as it already does while awake.
+ #pragma once
++extern "C" { uint32_t x1e_collapse_want(void); uint32_t x1e_collapse_now(void); uint32_t x1e_collapse_was_full(void); void x1e_collapse_parked(uint32_t part); void x1e_sleep_keep_buses(uint32_t who, bool keep); }  // kernel, x1e_collapse.h
++
++#include "MedionUsbSettle.h"
+ 
+ namespace medionusb {
+ 
+@@ -50,6 +53,8 @@ static volatile uint32_t gResting = 0u;    // guardian keeps its hands off these
+ static volatile uint32_t gStorage = kAll;  // controllers with a disk behind them; "all" until looked at
+ static volatile uint32_t gLooked = 0u;
+ static uint32_t gLateLog = 0u;
++static volatile uint32_t gCamNew = 0u;   // 1 after a sleep without the core supply, 2 macOS has asked for the saved state
++static volatile uint32_t *gCamPhy;
+ 
+ static bool sleeping()
+ {
+@@ -81,6 +86,7 @@ static void add(uint32_t i, uint64_t phys, uint32_t capVer, uint32_t ports)
+     if (i >= kCount || (capVer & 0xffu) != 0x20u || !ports || ports > 4u) return;
+     if (!gGcc) gGcc = mapRegs(kGccPhys, kGccBytes, true);
+     gSlot[i].wrap = mapRegs(phys + (kQscratch & ~0xfffu), 0x1000u, true);
++    if (i == 0u) gCamPhy = mapRegs(0x088e0000u, 0x1000u, false);
+     if (i == 1u) gUsbcPhy = mapRegs(kUsbcPhyPhys, kUsbcPhyBytes, false);
+     gSlot[i].capVer = capVer;
+     gSlot[i].ports = ports;
+@@ -161,6 +167,24 @@ static void tick()
+ // Guardian: ask after reading PORTSC. The bit is set before U3 is requested, so a U3 of ours is always recognised.
+ static bool resting(uint32_t i) { return (want(gResting) >> i) & 1u; }
+ 
++// Before the first read of a device on a port of the controller itself. location: bus, port, five zeros.
++static void settle(uint32_t location)
++{
++    const uint32_t i = (location >> 24) - 1u, p = ((location >> 20) & 0xfu) - 1u;
++    if (i >= kCount || (location & 0xfffffu) || p >= gSlot[i].ports) return;
++    Settle s;
++    for (;;) {
++        if (!powered(i)) return;
++        const Settle::Result r = s.step(mmioRead32(gSlot[i].regs, portOff(p)));
++        if (r == Settle::kSkip) return;
++        if (r != Settle::kWait) {
++            if (kTrace || r != Settle::kReady) IOLog("[medion-usb] %s port %u: %s after %u ms (%u ms asleep)\n", kControllers[i].name, p + 1u, r == Settle::kReady ? "ready" : "NOT awake", s.waited, s.asleep);
++            return;
++        }
++        IOSleep(1);
++    }
++}
++
+ static void linksToU3(uint32_t i)
+ {
+     volatile uint32_t *r = gSlot[i].regs;
+@@ -178,7 +202,7 @@ static void linksToU3(uint32_t i)
+         for (uint32_t p = 0; p < gSlot[i].ports; p++)
+             if ((asked & (1u << p)) && ((mmioRead32(r, portOff(p)) >> 5) & 0xfu) == 3u) done |= 1u << p;
+     }
+-    IOLog("[medion-usb] %s: links to U3 before stop: asked %#x reached %#x in %u us%s\n", kControllers[i].name, asked, done, waited,
++    if (kTrace || asked != done) IOLog("[medion-usb] %s: links to U3 before stop: asked %#x reached %#x in %u us%s\n", kControllers[i].name, asked, done, waited,
+           done == asked ? "" : " (NOT ALL, stopping anyway)");
+ }
+ 
+@@ -190,7 +214,7 @@ static void phyRestore(uint32_t i, const char *why)
+     for (uint32_t n = 0; n < kInfo[i].usb2; n++) mmioWrite32(s.regs, kDwc3Gusb2PhyCfg + n * 4u, s.saved2[n]);
+     for (uint32_t n = 0; n < kInfo[i].usb3; n++) mmioWrite32(s.regs, kDwc3Gusb3PipeCtl + n * 4u, s.saved3[n]);
+     s.saved = false;
+-    IOLog("[medion-usb] %s: PHY bits restored (%s) phy2=%#x\n", kControllers[i].name, why, mmioRead32(s.regs, kDwc3Gusb2PhyCfg));
++    if (kTrace) IOLog("[medion-usb] %s: PHY bits restored (%s) phy2=%#x\n", kControllers[i].name, why, mmioRead32(s.regs, kDwc3Gusb2PhyCfg));
+ }
+ 
+ static void phyRest(uint32_t i)
+@@ -210,7 +234,7 @@ static void phyRest(uint32_t i)
+     s.saved = true;
+     for (uint32_t n = 0; n < kInfo[i].usb2; n++) mmioWrite32(s.regs, kDwc3Gusb2PhyCfg + n * 4u, s.saved2[n] | kSusphy2 | kEnblslpm);
+     for (uint32_t n = 0; n < kInfo[i].usb3; n++) mmioWrite32(s.regs, kDwc3Gusb3PipeCtl + n * 4u, s.saved3[n] | kSusphy3);
+-    IOLog("[medion-usb] %s: PHYs may suspend, phy2 %#x -> %#x\n", kControllers[i].name, s.saved2[0], mmioRead32(s.regs, kDwc3Gusb2PhyCfg));
++    if (kTrace) IOLog("[medion-usb] %s: PHYs may suspend, phy2 %#x -> %#x\n", kControllers[i].name, s.saved2[0], mmioRead32(s.regs, kDwc3Gusb2PhyCfg));
+ }
+ 
+ // X1EUsbXhci::start and ::regRead32. AppleUSBXHCI reads the capability register at offset 0 first (proven for the camera controller).
+@@ -232,6 +256,10 @@ static void beforeCommand(const void *self, uint64_t address, uint32_t value)
+         Slot &s = gSlot[i];
+         if (s.owner != self) continue;
+         if (!s.window || address != s.window + 0x20u || !powered(i)) return;
++        if (i == 0u && want(gCamNew)) {
++            if (value & 3u) __atomic_store_n(&gCamNew, 0u, __ATOMIC_RELEASE);                 // reset or running: done
++            else if (value & 0x200u) __atomic_store_n(&gCamNew, 2u, __ATOMIC_RELEASE);
++        }
+         const bool runs = mmioRead32(s.regs, 0x20u) & 1u, willRun = value & 1u;
+         if (runs && !willRun && !(value & 2u) && sleeping()) {
+             if (want(gLog)) show(i, "before stop");
+@@ -267,18 +295,51 @@ static void usbcPhyDown()
+     phyBits(0x00u, 0u, 1u); phyBits(0x44u, 3u, 0u); phyBits(0x40u, 1u, 0u);
+     IOLog("[medion-usb] USB-C PHY off: power=%#x start=%#x\n", pcs(0x40u), pcs(0x44u));
+ }
++static void usbcLaneB()     // the USB-C circuit's second lane loses its settings without the core supply; the first keeps the same ones
++{
++    if (!x1e_collapse_was_full()) return;
++    for (uint32_t a = 0x400u; a < 0xa00u; a += 4u) {
++        const uint32_t v = gUsbcPhy[a / 4u];
++        if (gUsbcPhy[(a + 0x600u) / 4u] != v) gUsbcPhy[(a + 0x600u) / 4u] = v;
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++}
+ static void usbcPhyUp()
+ {
+     if (!gUsbcPhyOff) return;
+     if (!usbcPhyReadable()) { IOLog("[medion-usb] USB-C PHY not switched on again, not readable\n"); return; }
+     gUsbcPhyOff = false;
+-    phyBits(0x40u, 0u, 1u); IODelay(10u); phyBits(0x44u, 0u, 3u); phyBits(0x00u, 1u, 0u);
++    phyBits(0x40u, 0u, 1u); IODelay(10u); usbcLaneB(); phyBits(0x44u, 0u, 3u); phyBits(0x00u, 1u, 0u);
+     uint32_t us = 0u;
+     for (; (pcs(0x14u) & (1u << 6)) && us < 10000u; us += 50u) IODelay(50u);
+     IOLog("[medion-usb] USB-C PHY on again after %u us%s: status=%#x\n", us, us < 10000u ? "" : " (NOT READY)", pcs(0x14u));
+ }
+ 
+ // X1EUsbManager::callPlatformFunction: the kernel's last step before sleep and first after it (thread context).
++struct KeptRange { bool phy; uint16_t from, to; };       // of the camera's controller, or of its USB 2 PHY
++static constexpr KeptRange kKept[] = { { false, 0xc100, 0xc114 }, { false, 0xc11c, 0xc120 }, { false, 0xc128, 0xc130 }, { false, 0xc200, 0xc204 }, { false, 0xc2c0, 0xc2c4 },
++    { false, 0xc300, 0xc320 }, { false, 0xc380, 0xc38c }, { false, 0xc608, 0xc614 }, { false, 0xc630, 0xc634 }, { true, 0x0, 0x154 } };
++static uint32_t gKept[128];
++static_assert((0x14 + 4 + 8 + 4 + 4 + 0x20 + 0xc + 0xc + 4 + 0x154) / 4 <= 128);
++static void keptPass(bool after)
++{
++    if (!gSlot[0].regs || !powered(0u)) return;
++    uint32_t n = 0u;
++    for (const KeptRange &k : kKept) for (uint32_t off = k.from; off < k.to; off += 4u, n++) {
++        volatile uint32_t *r = k.phy ? (gCamPhy ? gCamPhy + off / 4u : nullptr) : gSlot[0].regs + off / 4u;
++        if (!r) continue;
++        const uint32_t v = *r;
++        if (!after) gKept[n] = v;
++        else if (v != gKept[n]) { *r = gKept[n]; __asm__ volatile("dsb sy" ::: "memory"); }
++    }
++}
++// X1EUsbXhci::regRead32. Bit 10 of USBSTS: the saved state could not be restored.
++static inline uint32_t afterRead(const void *self, uint64_t base, uint32_t offset, uint32_t value)
++{
++    if (want(gCamNew) == 2u && gSlot[0].owner == self && gSlot[0].window && base + offset == gSlot[0].window + 0x24u && !(value & (1u << 9))) return value | (1u << 10);
++    return value;
++}
++
+ static bool hook(const OSSymbol *name)
+ {
+     if (!name) return false;
+@@ -286,13 +347,18 @@ static bool hook(const OSSymbol *name)
+         const uint32_t mask = want(gSusphy) & want(gU3);
+         for (uint32_t i = 0; i < kCount; i++) if ((mask >> i) & 1u) phyRest(i);
+         for (uint32_t i = 0; i < kCount; i++) if (gSlot[i].saved) { IODelay(kPhySettleUs); break; }
++        keptPass(false);
+         usbcPhyDown();
++        x1e_sleep_keep_buses(2u, !gUsbcPhyOff);                                 // something is plugged in, or we do not know
++        x1e_sleep_keep_buses(16u, !want(gLooked) || want(gStorage) != 0u);     // a disk would be cut off
+         if (want(gLog)) showAll("asleep");
+         return true;
+     }
+     if (name->isEqualTo("IOPlatformWakeAction")) {
+         usbcPhyUp();
+         if (want(gLog)) showAll("woken");
++        if (x1e_collapse_was_full()) keptPass(true);
++        if (x1e_collapse_want()) __atomic_store_n(&gCamNew, 1u, __ATOMIC_RELEASE);     // it fails after the lighter sleep too
+         for (uint32_t i = 0; i < kCount; i++) phyRestore(i, "wake");
+         return true;
+     }
+diff --git a/tools/stage1-kc/native-usb/MedionUsbSettle.h b/tools/stage1-kc/native-usb/MedionUsbSettle.h
+new file mode 100644
+index 0000000..e27c617
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/MedionUsbSettle.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// MedionUsbSettle.h - a USB 2 device needs 10 ms after its port was woken before it has to answer (USB 2.0, 7.1.7.7).
++// macOS suspends a port right after giving the device its address, our guardian wakes it again, and macOS then reads the
++// first descriptor about 1 ms later. A device that is not ready by then counts as broken and its port is given up.
++#pragma once
++#include <stdint.h>
++
++namespace medionusb {
++
++// true = the long USB and webcam trace in the kernel log (boot: +700 lines); errors are always logged
++static constexpr bool kTrace = false;
++
++struct Settle {
++    static constexpr uint32_t kAwakeMs = 20u, kLimitMs = 400u;
++    enum Result { kWait, kReady, kSkip, kTimeout };
++    uint32_t waited = 0u, awake = 0u, asleep = 0u;
++
++    // Once per millisecond with the port's PORTSC.
++    Result step(uint32_t portsc)
++    {
++        const uint32_t link = (portsc >> 5) & 0xfu, speed = (portsc >> 10) & 0xfu;
++        if ((portsc & 3u) != 3u || speed >= 4u) return kSkip;      // nothing there, not enabled, or USB 3
++        if (link == 0u) awake++;
++        else { awake = 0u; asleep++; }
++        if (awake > kAwakeMs) return kReady;
++        if (waited >= kLimitMs) return kTimeout;
++        waited++;
++        return kWait;
++    }
++};
++
++// Control request to a device behind a hub. macOS may suspend the port of the hub at any time while it still asks the
++// device who it is, and then nothing gets through: transaction error, or a stall reported by the hub for a slow device.
++// send() -> result, wake() -> true when the port was asleep and has been woken, first = first read of a new device.
++static constexpr uint32_t kNoAnswer = 0xe00002edu, kStalled = 0xe0005000u;
++template <class Send, class Wake> static inline uint32_t ask(bool first, Send send, Wake wake)
++{
++    for (unsigned attempt = 1;; ++attempt) {
++        const uint32_t result = send();
++        if ((result != kNoAnswer && result != kStalled) || attempt == 4u) return result;
++        const bool woken = wake();
++        if (!woken && !first) return result;        // a real answer: this device does not know the request
++    }
++}
++
++} // namespace medionusb
+diff --git a/tools/stage1-kc/native-usb/X1EHubResume.hpp b/tools/stage1-kc/native-usb/X1EHubResume.hpp
+index 9dc6dda..3ed9eea 100644
+--- a/tools/stage1-kc/native-usb/X1EHubResume.hpp
++++ b/tools/stage1-kc/native-usb/X1EHubResume.hpp
+@@ -16,19 +16,22 @@ static constexpr bool child(uint32_t root, uint32_t loc, uint32_t p, bool ss)
+ {
+     (void)ss;
+     const uint32_t rootPort = (root >> 20) & 0xfu;
++    unsigned shift = 16u;       // place of the port in the location: behind the last hub
++    while (shift && (root & ((1u << (shift + 4u)) - 1u))) shift -= 4u;
+     return (root >> 24) >= 1u && (root >> 24) <= 3u && rootPort >= 1u && rootPort <= 8u &&
+-           (root & 0x0fffffu) == 0u && p >= 1u && p <= 15u && loc == (root | (p << 16));
++           (root & ((1u << (shift + 4u)) - 1u)) == 0u && p >= 1u && p <= 15u && loc == (root | (p << shift));
+ }
+ static uint32_t reports;
+ 
+-static void wake(IOService *port)
++// true: the port was asleep and is awake now
++static bool wake(IOService *port)
+ {
+-    if (!port || port->isInactive()) return;
++    if (!port || port->isInactive()) return false;
+     auto *driver = port->getProvider();
+-    if (!driver || driver->isInactive()) return;
++    if (!driver || driver->isInactive()) return false;
+     auto *hub = OSDynamicCast(IOUSBHostDevice, driver->getProvider());
+     if (!hub || hub->isInactive() || usbProperty(hub, "bDeviceClass") != 9u ||
+-        usbProperty(hub, "kUSBCurrentConfiguration") != 1u || displayHub(hub)) return;
++        usbProperty(hub, "kUSBCurrentConfiguration") != 1u || displayHub(hub)) return false;
+     struct Hold {
+         IOService *node;
+         explicit Hold(IOService *s) : node(s) { node->retain(); }
+@@ -37,7 +40,7 @@ static void wake(IOService *port)
+     const auto proto = usbProperty(hub, "bDeviceProtocol");
+     const auto usb = usbProperty(hub, "bcdUSB");
+     if (!((usb >= 0x200 && usb < 0x300 && proto <= 2u) ||
+-          (usb >= 0x300 && usb < 0x400 && proto == 3u))) return;
++          (usb >= 0x300 && usb < 0x400 && proto == 3u))) return false;
+     const bool ss = proto == 3u;
+     OSObject *obj = port->copyProperty("usb-port-number");
+     OSData *data = OSDynamicCast(OSData, obj);
+@@ -45,7 +48,7 @@ static void wake(IOService *port)
+     if (data && data->getLength() == sizeof(p) && data->getBytesNoCopy())
+         memcpy(&p, data->getBytesNoCopy(), sizeof(p));
+     OSSafeReleaseNULL(obj);
+-    if (!child(usbProperty(hub, "locationID"), usbProperty(port, "locationID"), p, ss)) return;
++    if (!child(usbProperty(hub, "locationID"), usbProperty(port, "locationID"), p, ss)) return false;
+     const uint16_t index = static_cast<uint16_t>(p);
+     StandardUSB::DeviceRequest get{0xa3, 0, 0, index, 4};
+     uint8_t bytes[4] = {};
+@@ -73,10 +76,12 @@ static void wake(IOService *port)
+                 if (active(ss, after) || !(after & 1u) || (after & 0x18u)) break;
+                 if (i < 3) IOSleep(4);
+             }
++            if (!ss) IOSleep(10);       // a USB 2 device may take 10 ms after it was woken
+         }
+     }
+-    if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 48u)
++    if ((rc || (attempt && !active(ss, after))) && __atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 48u)
+         IOLog("X1EHubResume ss=%u p=%u before=%x change=%x wake=%u after=%x rc=%x\n",
+               unsigned(ss), p, unsigned(before), unsigned(change), unsigned(attempt), unsigned(after), unsigned(rc));
++    return attempt && !rc && active(ss, after);
+ }
+ } // namespace X1EHubResume
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index 947802f..86215bb 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -611,7 +611,7 @@ static constexpr uint32_t kCamTagBytes = 65u * 32u * sizeof(softir::Retag), kCam
+ static_assert(kCamTagBytes <= 65536u, "retag table size");
+ 
+ static bool camRam(uint64_t p) { return p >= 0x80000000ULL && p < 0x1000000000ULL; }
+-static bool camLog() { return gCam.lines < 500u && ++gCam.lines; }
++static bool camLog() { return medionusb::kTrace && gCam.lines < 500u && ++gCam.lines; }
+ static uint32_t camMs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return uint32_t(ns / 1000000u); }
+ struct CamMem {
+     uint32_t rd32(uint64_t p) { return camRam(p) ? ml_phys_read_word_64(p) : 0u; }
+@@ -1015,7 +1015,7 @@ void X1EUsbXhciNub::pollLoop()
+         const IOReturn rc = armcpu_spi_attach(line->intid, false, usbLineIrq, line, nullptr, nullptr);
+         armcpu_spi_set_enabled(line->intid, false);
+         line->attached = rc == kIOReturnSuccess;
+-        IOLog("[medion-usb] %s: interrupt line %u attach rc=%#x\n", getName(), line->intid, rc);
++        if (rc || medionusb::kTrace) IOLog("[medion-usb] %s: interrupt line %u attach rc=%#x\n", getName(), line->intid, rc);
+     }
+     usbwait::Wait wait;
+     wait.line = line && wantLine && base && line->attached;
+@@ -1074,7 +1074,7 @@ void X1EUsbXhciNub::pollLoop()
+         X1EPlatformShared *shared = x1ePlatformShared();
+         const uint32_t ms = wait.next(connected, shared && __atomic_load_n(&shared->batterySaver, __ATOMIC_RELAXED));
+         const uint64_t now = mach_absolute_time();
+-        if (had != wait.line || (shown < 12u && now - lastLog >= logGap)) {
++        if (medionusb::kTrace && (had != wait.line || (shown < 12u && now - lastLog >= logGap))) {
+             shown++; lastLog = now;
+             IOLog("[medion-usb] %s: %s; waits=%llu announced=%llu/%llu/%llu missed=%llu/%llu/%llu empty=%llu\n", getName(),
+                   wait.line ? "waiting for interrupts" : "timed", wait.waits, wait.hits[0], wait.hits[1], wait.hits[2],
+@@ -1211,10 +1211,11 @@ public:
+     {
+         auto *shared = x1ePlatformShared();
+         const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
+-        if (client == this && buffer && request.bmRequestType == 0x80 &&
++        const bool first = client == this && buffer && request.bmRequestType == 0x80 &&
+             request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
+             (request.wLength == 8 || request.wLength == 18) && !isInactive() &&
+-            !getProperty("idVendor")) X1EHubResume::wake(getProvider());
++            !getProperty("idVendor");
++        if (first) X1EHubResume::wake(getProvider());
+         if (mode && client == this && buffer && request.bmRequestType == 0x80 &&
+             request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
+             request.wLength == 8 && isMonitorPort()) {
+@@ -1225,7 +1226,20 @@ public:
+                 break;
+             }
+         }
+-        return IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
++        const uint32_t location = usbProperty(getProvider(), "locationID");
++        unsigned asked = 0;
++        const IOReturn result = static_cast<IOReturn>(medionusb::ask(first, [&]() -> uint32_t {
++            if (first) medionusb::settle(location);
++            transferred = 0;
++            asked++;
++            return static_cast<uint32_t>(IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout));
++        }, [&]() -> bool {
++            if (isInactive()) return false;
++            if (first) IOSleep(10);
++            return X1EHubResume::wake(getProvider());
++        }));
++        if (asked > 1u && (result || medionusb::kTrace)) IOLog("[medion-usb] device at %#x: request %#x/%#x asked %u times, %#x\n", location, request.bRequest, request.wValue, asked, result);
++        return result;
+     }
+ 
+     static void resumePort(IOUSBHostDevice *hub)
+@@ -1520,8 +1534,8 @@ public:
+         if (speed == 1 && mode && hasRootHub()) {
+             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
+         }
+-        // A nonzero flags argument requires the original controller factory.
+-        if (!flags && speed >= 1u && speed <= 4u && hasRootHub(true)) {
++        // speed: 0 low (mice, many keyboards), 1 full, 2 high, 3 super. The original factory ignores flags.
++        if (speed <= 4u && (speed <= 3u || hasRootHub(true))) {
+             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
+         }
+         return AppleUSBXHCI::opaque299_226219(speed, address, flags);
+@@ -1571,7 +1585,7 @@ public:
+             IOSimpleLockUnlockEnableInterrupt(gCam.lock, is);
+             return v;
+         }
+-        const uint32_t value = r[offset / 4u];
++        const uint32_t value = medionusb::afterRead(this, base, offset, r[offset / 4u]);
+         medionusb::sawRead(this, base, offset, value);
+         if (this == gCam.owner) {
+             // AppleUSBXHCI caches the capability registers from offset 0 up before it uses anything else
+@@ -1775,12 +1789,12 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+     IOLog("[x1e-usb] === diag %s (read64=%llu write64=%llu) ===\n",
+           tag, (unsigned long long)gXhciReads64, (unsigned long long)gXhciWrites64);
+ 
+-    if (gCam.ready)
++    if (medionusb::kTrace && gCam.ready)
+         IOLog("[medion-cam] %s events: transfer=%llu command=%llu port=%llu other=%llu errors=%u | channels %llu/%llu/%llu pending %u%u%u hwIdx=%u doorbells=%llu retagged=%llu\n",
+               tag, gCam.types[32], gCam.types[33], gCam.types[34], gCam.types[37] + gCam.types[38] + gCam.types[39], gCam.errors,
+               gCam.st.ir[0].events, gCam.st.ir[1].events, gCam.st.ir[2].events,
+               gCam.st.pending(0), gCam.st.pending(1), gCam.st.pending(2), gCam.st.hwIdx, gCam.doorbells, gCam.retagged);
+-    if (gCam.isoTds) camReportIso(tag);
++    if (medionusb::kTrace && gCam.isoTds) camReportIso(tag);
+     // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
+     for (const auto &desc : kControllers) {
+ #if X1E_USB4_HANDOFF
+@@ -1806,7 +1820,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+                   desc.name, cmd, sts, (unsigned long long)dcbaap);
+             for (uint32_t p = 0; p < maxPorts && p < 8u; p++) {
+                 uint32_t psc = mmioRead32(base, capLen + 0x400u + p * 0x10u);
+-                if (desc.busNum == 1u)
++                if (medionusb::kTrace && desc.busNum == 1u)
+                     IOLog("[medion-usb]   %s %s port[%u] PORTSC=%#x\n", desc.name, tag, p + 1, psc);
+                 if (psc & 1u) {
+                     IOLog("[x1e-usb]     port[%u] CONNECTED: PORTSC=%#x (PED=%u PP=%u SPD=%u PLS=%u)\n",
+@@ -1924,6 +1938,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+         m->release();
+     }
+     IOLog("[x1e-usb]   summary %s: %u USB devices, %u Ethernet interfaces\n", tag, usbCount, netCount);
++    if (!medionusb::kTrace) return;
+     unsigned busyCount = 0, below = 0;
+     if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
+         while (OSObject *o = it->getNextObject()) {
+@@ -2032,10 +2047,10 @@ bool X1EUsbManager::start(IOService *provider)
+               usbcmd, usbsts, gctl, prtCapDir, snpsid);
+ 
+         // Medion: read-only capability facts (webcam controller usb_2). AppleUSBXHCI needs MaxIntrs >= 3.
+-        IOLog("[medion-usb] %s hcs1=%#x MaxIntrs=%u hcs2=%#x hcs3=%#x hcc1=%#x dboff=%#x rtsoff=%#x hcc2=%#x\n",
++        if (medionusb::kTrace) IOLog("[medion-usb] %s hcs1=%#x MaxIntrs=%u hcs2=%#x hcs3=%#x hcc1=%#x dboff=%#x rtsoff=%#x hcc2=%#x\n",
+               desc.name, hcs1, (hcs1 >> 8) & 0x7ffu, mmioRead32(base, 0x08u), mmioRead32(base, 0x0cu),
+               mmioRead32(base, 0x10u), mmioRead32(base, 0x14u), mmioRead32(base, 0x18u), mmioRead32(base, 0x1cu));
+-        for (uint32_t x = (mmioRead32(base, 0x10u) >> 16) * 4u, n = 0; x >= 0x20u && x + 0x10u <= kXhciWindowBytes && n < 12u; n++) {
++        for (uint32_t x = (mmioRead32(base, 0x10u) >> 16) * 4u, n = 0; medionusb::kTrace && x >= 0x20u && x + 0x10u <= kXhciWindowBytes && n < 12u; n++) {
+             const uint32_t c0 = mmioRead32(base, x);
+             IOLog("[medion-usb]   %s xcap @%#x id=%u %#x %#x %#x\n", desc.name, x, c0 & 0xffu, c0,
+                   mmioRead32(base, x + 4u), mmioRead32(base, x + 8u));

@@ -1,0 +1,78 @@
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -338,6 +338,35 @@
+   return (int)st;
+ }
+ 
++static volatile uint32_t g_m3_quiet = 0;
++int nw_wifi_m3_quiet(void) { return (int)__atomic_load_n(&g_m3_quiet, __ATOMIC_ACQUIRE); }
++/* The firmware may be busy and refuses then; Linux asks up to ten times. */
++static int nw_m3_tell_firmware(struct ath12k *ar) {
++  struct ath12k_base *ab = ar->ab;
++  const u64 start = lx_now_ms();
++  int tries = 0, ret = 0;
++  clear_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
++  while (tries < 40 && lx_now_ms() - start < 1500) {
++    tries++;
++    reinit_completion(&ab->htc_suspend);
++    ret = ath12k_wmi_wow_enable(ar);
++    if (ret) break;
++    if (!wait_for_completion_timeout(&ab->htc_suspend, HZ / 2)) { ret = -ETIMEDOUT; break; }
++    if (test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags)) return 0;
++    ret = -EBUSY;
++    msleep(10);
++  }
++  lx_log(3, "wifi: firmware does NOT agree to sleep: %d after %d tries, %u ms", ret, tries, (unsigned)(lx_now_ms() - start));
++  return ret ? ret : -EBUSY;
++}
++static void nw_m3_wake_firmware(struct ath12k *ar) {
++  struct ath12k_base *ab = ar->ab;
++  reinit_completion(&ab->wow.wakeup_completed);
++  int ret = ath12k_wmi_wow_host_wakeup_ind(ar);
++  if (!ret && !wait_for_completion_timeout(&ab->wow.wakeup_completed, HZ)) ret = -ETIMEDOUT;
++  if (ret) lx_log(3, "wifi: firmware does not answer after the sleep: %d", ret);
++}
++
+ static void nw_wifi_m3_process(void) {
+   uint32_t req = __atomic_exchange_n(&g_m3_req, NW_M3_REQ_NONE, __ATOMIC_ACQ_REL);
+   if (req == NW_M3_REQ_NONE)
+@@ -368,6 +397,7 @@
+         break;
+       lx_idle(2);
+     }
++    const int agreed = nw_m3_tell_firmware(ar) == 0;
+     ath12k_hif_irq_disable(ab);
+     ath12k_hif_ce_irq_disable(ab);
+     (void)ath12k_hif_suspend(ab);
+@@ -376,11 +406,13 @@
+     if (mhi->dev_state == MHI_STATE_M3) {
+       __atomic_add_fetch(&g_m3_entries, 1u, __ATOMIC_RELAXED);
+       __atomic_store_n(&g_m3_last_err, 0, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_quiet, (uint32_t)agreed, __ATOMIC_RELEASE);
+       __atomic_store_n(&g_m3_state, NW_WIFI_M3_SUSPENDED, __ATOMIC_RELEASE);
+       lx_log(6, "wifi: MHI M3 entered (dev_state=%u pm_state=%#x)", (unsigned)mhi->dev_state, (unsigned)mhi->pm_state);
+     } else {
+       ath12k_hif_ce_irq_enable(ab);
+       ath12k_hif_irq_enable(ab);
++      if (agreed) nw_m3_wake_firmware(ar);
+       __atomic_add_fetch(&g_m3_fails, 1u, __ATOMIC_RELAXED);
+       __atomic_store_n(&g_m3_last_err, -EIO, __ATOMIC_RELAXED);
+       __atomic_store_n(&g_m3_state, NW_WIFI_M3_ERROR, __ATOMIC_RELEASE);
+@@ -407,6 +439,7 @@
+     }
+     ath12k_hif_ce_irq_enable(ab);
+     ath12k_hif_irq_enable(ab);
++    if (__atomic_exchange_n(&g_m3_quiet, 0u, __ATOMIC_ACQ_REL) && mhi->dev_state == MHI_STATE_M0) nw_m3_wake_firmware(ar);
+     __atomic_store_n(&g_m3_dev_state, (uint32_t)mhi->dev_state, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_m3_pm_state, (uint32_t)mhi->pm_state, __ATOMIC_RELAXED);
+     if (mhi->dev_state == MHI_STATE_M0) {
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -245,6 +245,7 @@
+   uint32_t pm_state;
+ };
+ int nw_wifi_m3_request(int enter);
++int nw_wifi_m3_quiet(void);     /* 1: the firmware has agreed to the sleep */
+ int nw_wifi_m3_state(struct nw_wifi_m3_info *out);
+ #ifdef __cplusplus
+ }

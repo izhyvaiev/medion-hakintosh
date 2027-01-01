@@ -1,10 +1,10 @@
 # Sleep and closing the lid
 
-**State on 31 December 2026: works.** Close the lid and the laptop sleeps, open it and it wakes. Asleep it needs about **1.7 W**, so a full battery loses roughly 3.5 % an hour.
+**State on 1 January 2027: works.** Close the lid and the laptop sleeps, open it and it wakes. Asleep it needs about **0.54 W**, so a full battery loses roughly 1.1 % an hour.
 
 | Situation | What happens |
 | --- | --- |
-| Lid closed | Deep sleep: all cores but one are off, every device rests. Opening the lid wakes |
+| Lid closed | Deep sleep: the cores, every device, the SSD and the main supplies of the chip are off. Opening the lid wakes |
 | Sleep from the Apple menu, lid open | Light sleep. A key, the touchpad or the power button wakes. Needs clearly more power |
 | Lid closed during light sleep | Wakes for a moment and goes on to deep sleep |
 | First minute after the start | Sleep is still off. It switches itself on when all drivers are up |
@@ -15,17 +15,17 @@ Closing the lid stops music and downloads, as on any MacBook.
 
 One laptop, macOS 27.3 (26C62), charger unplugged, nothing plugged in, Wi-Fi connected.
 
-| Test, 30 December 2026 | Power asleep |
+| Test | Power asleep |
 | --- | ---: |
-| Lid closed for 108 minutes, one sleep, 392 mAh used | **1.7 W** (1.4 to 2.0, the battery counts in steps of 66 mAh) |
-| Six sleeps of 40 s: everything but USB rests | 3.9 to 4.1 W |
-| Same test, USB rests as well | 1.87 to 1.95 W |
+| Everything off: lid closed for 345 minutes, one sleep, 403 mAh used | **0.54 W** (0.45 to 0.63, the battery counts in steps of 66 mAh) |
+| Main supplies still on (patches up to 0021): lid closed for 108 minutes, 392 mAh | 1.7 W |
+| The same, USB awake | 3.9 to 4.1 W |
 
-The short sleeps alternated between both settings and used an earlier kernel that also lowered memory and bus clocks through the power controller (`debug.x1e_sleep_rpmh_mask=1350`). The kernel here leaves that off, and that is how the 108 minutes were measured.
+The long test ran on a kernel with extra measuring code and the same settings. The patches here were tested with short sleeps by timer, lid and menu, and everything went off each time; afterwards only log output was reduced.
 
-After every sleep the picture, sound, Bluetooth, webcam, USB and Wi-Fi came back; Wi-Fi needs 5 to 8 s. Short sleeps by lid were also tested with the charger connected.
+After every sleep the picture, sound, Bluetooth, webcam, USB and Wi-Fi came back; Wi-Fi needs 5 to 8 s.
 
-**Not tested:** a disk or stick plugged in during sleep, more than two hours at a time, external screens.
+**Not tested:** a disk or stick plugged in during sleep, more than six hours at a time, external screens.
 
 ## What made the difference
 
@@ -33,6 +33,9 @@ After every sleep the picture, sound, Bluetooth, webcam, USB and Wi-Fi came back
 2. **Everything has to rest.** Stopping the cores alone left 4 to 6 W. Screen supply, graphics, video, sound, Wi-Fi and Bluetooth each give back their clocks (0020).
 3. **USB was the biggest single item: 2 W.** Camera, internal hub and USB-C stayed fully awake although their controllers were stopped. The links must go to U3 *before* the controller stops, and the PHYs need permission to suspend (0021).
 4. **An empty USB-C port is not free.** Its SuperSpeed PHY and the retimer chip keep their supplies until somebody switches them off.
+5. **One remaining vote keeps the whole chip on.** Only when graphics, video, screen, Wi-Fi, PCIe and the kernel have all withdrawn their votes does the chip switch off its core supply (cx) and the memory (0023, kernel/0005).
+6. **The SSD needs its supply cut.** It is shut down properly first, then loses its 3.3 V (GPIO 18). On waking it starts anew before anything reads from it.
+7. **The Wi-Fi firmware must agree.** It has to be told about the sleep and answer, otherwise the connection is gone after some sleeps (ath12kwifi/0003).
 
 ## Switches
 
@@ -51,16 +54,19 @@ Read with `sysctl NAME`, change with `sudo sysctl NAME=VALUE`, until the next st
 | `debug.x1e_wifi_m3_sleep`, `debug.x1e_gpu_sleep_clk`, `debug.x1e_vpu_sleep_mode`, `debug.x1e_dpu_sleep_mode` | 1 | 0, 1 |
 | `debug.x1e_bt_sleep_mode` | 2 | 0 to 2 |
 | `debug.x1e_sleep_pd_mode`, `debug.x1e_sleep_pdc_mode` | 4, 3 | 4 = deep sleep, 3 = the lid can wake it |
+| `debug.x1e_collapse` | 15 | 0 = the main supplies stay on (about 1.7 W). Try this first if something does not come back |
+| `debug.medion_ssd_off` | 2 | 0 = the SSD keeps its supply |
+| `debug.x1e_collapse_last` | | text: what the last sleep reached, `full=1` = everything was off |
 | `machdep.x1e_sleep` | | text: number of sleeps, last reason, duration |
 
-Test it on your laptop: `sudo bash ~/medion/sleep.sh`, about 5 minutes and one long sleep.
+Test it on your laptop: `sudo bash ~/medion/sleep.sh`, about 5 minutes and one long sleep. `sudo bash ~/medion/usb-check.sh` is a one-minute test of two deep sleeps and all USB devices.
 
 > [!CAUTION]
 > Never set these bits of `debug.x1e_sleep_rpmh_mask`: `0x10` (black screen until restart), `0x80` and `0x800` (immediate restart).
 
-## Known problem
+## Fixed: the right USB-A port
 
-After waking, the internal USB hub with the fingerprint reader behind it sometimes fails to answer and comes back at the next sleep. The reader has no driver anyway, and camera and USB ports were not affected.
+The port is behind an internal hub. Its USB 2 half was sometimes missing after waking, and a mouse was never detected there, even without any sleep. Both are fixed in patch 0022: macOS suspends the port of a new device while it still asks who it is, and the driver now wakes it every time. USB 3 sticks were not affected.
 
 ## Medion compared with the Yoga Slim 7x
 
@@ -82,8 +88,10 @@ Most of the sleep work was done on the Yoga. These points differ or had to be ch
 | Medion 14 S1 Elite | Windows 11, 64 sleeps, 268 h | **0.18 W** |
 | ASUS Vivobook S15 | Linux, [x1e-sleep](https://github.com/justririll/x1e-sleep) | 0.17 to 0.25 W |
 | Galaxy Book4 Edge 14 | Linux, [omarchy-pkgs #7114](https://github.com/omacom/omarchy-pkgs/issues/7114) | 0.26 W |
+| **Medion 14 S1 Elite** | **macOS 26C62, this repository** | **0.54 W** |
 | Yoga Slim 7x, X1E-78-100 | macOS 26C60, [#29](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/29) (draft) | 1.25 to 1.36 W |
-| **Medion 14 S1 Elite** | **macOS 26C62, this repository** | **1.7 W** |
 | Yoga Air 14s, X1P-64-100 | macOS 26C60, [#208](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/208) | 1.8 W |
 
-Figures from the linked authors, except the two Medion rows. The gap to Windows: the chip's main supplies (cx, mx) and the memory never reach their sleep state here. The counters of the power controller (`aosd`, `cxsd`, `ddr`) stay at 0. That is the next step.
+Figures from the linked authors, except the two Medion rows.
+
+The supply work follows [nwjq's branch for the Acer SFA14-11](https://github.com/nwjq/Snapdragon-Hackintosh/tree/acer/sfa14-11). What the remaining 0.35 W to Windows are is not known yet.

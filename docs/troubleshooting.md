@@ -9,7 +9,7 @@
 | Menu file or kernel "not found", MACBOOT looks empty | Windows has encrypted the partition | `manage-bde -off M:` and set `PreventDeviceEncryption`, [install.md](install.md) |
 | Kernel panic very early | The interrupt handler is installed too late | `apply-patches.sh all` after `3-prepare.sh`; it must say `fixed` or `already fixed` |
 | Black screen, or stuck before the desktop | | "macOS safe", then "macOS safest" |
-| Restart hangs for 10 to 15 s | A device stays busy forever, usually a missing Apple module | Unplug USB devices. Kernel log: `[medion-busy]` |
+| Restart hangs for 10 to 15 s | A device stays busy forever, usually a missing Apple module | Unplug USB devices. For details set `kTrace` in `MedionUsbSettle.h` to true, build, and look for `[medion-busy]` in the kernel log |
 
 ## In macOS
 
@@ -30,6 +30,7 @@
 | Netflix fails in Safari | Use Vivaldi. Safari needs a device identity of a real Mac, and this project does not fake one |
 | An app crashes with "AIR compile failed" | Build the graphics driver with `patches/nativemetal` |
 | Screen stays dark after opening the lid | Wait 40 s, press a key. If it happens again: `sudo sysctl debug.x1e_sleep_enable=0` after each start, and please report it with the log |
+| A USB device is missing after waking | Plug it in again. `sudo bash ~/medion/usb-check.sh` tests two sleeps in a minute and writes a report |
 | Music or a download stops when the lid closes | That is sleep. `sudo sysctl debug.x1e_sleep_enable=0` keeps the laptop running, only the screen goes dark |
 | "The installer can not be opened", error -36 | Kernel patch 0004 is missing |
 | macOS freezes on battery | Add `x1e-link-save=0` and please report your SSD model |

@@ -17,7 +17,10 @@ the Xiaomi Pad 8 Pro and OnePlus Pad 2 Pro (BSD-2-Clause-Patent).
 patches/snapdragon-hackintosh/0018 follows an idea of pull request #108 by yuanliang160 (MIT); 0019 contains part of pull request #113 (MIT).
 patches/snapdragon-hackintosh/0020, patches/kernel/0003 and patches/ath12kwifi/0002 are based on the Yoga sleep work of
 host2318/Snapdragon-Hackintosh (branch yoga-x1p64-eco) and pull request #29 (MIT; changes to XNU under APSL 2.0).
-patches/kernel/0001, 0003 and 0004 change files of Apple's open source XNU (APSL 2.0). patches/ath12kwifi changes Ath12kWifi / Linux ath12k sources.
+patches/snapdragon-hackintosh/0023 and patches/kernel/0005 contain and follow code of nwjq/Snapdragon-Hackintosh, branch acer/sfa14-11
+(BSD-2-Clause-Patent): switching the chip's supplies and the SSD off in deep sleep. The files keep their licence line.
+patches/ath12kwifi/0003 adapts the sleep handshake of Linux ath12k (wow.c, BSD-3-Clause-Clear, Copyright (c) Qualcomm).
+patches/kernel/0001, 0003, 0004 and 0005 change files of Apple's open source XNU (APSL 2.0). patches/ath12kwifi changes Ath12kWifi / Linux ath12k sources.
 
-Register sequences and values were taken as facts from public Linux sources and device trees. No Linux code was copied.
+Register sequences and values were taken as facts from public Linux sources and device trees. Apart from ath12kwifi/0003 no Linux code was copied.
 There are no Apple, Qualcomm or Medion files in this repository. Not affiliated with Apple, Qualcomm, Microsoft or Medion.

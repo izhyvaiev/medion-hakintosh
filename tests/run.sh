@@ -9,7 +9,7 @@ for f in "$T"/*.cpp "$T"/*.c; do n=$(basename "${f%.*}")
     elif [ "${f##*.}" = c ]; then gcc -Wall $S $I -o $D/$n "$f" $K/native-audio/X1EAudioReach.c $K/native-audio/X1EGpr.c; else g++ -std=c++17 -Wall -Wno-unused-function -O1 $S $I -o $D/$n "$f"; fi && $D/$n ) > $D/$n.log 2>&1
   echo $? > $D/$n.rc & done
 # tests that came with the changes of others
-for x in native-bt/test_bt_h4_dlc.c native-bt/test_bt_h4_madv.c native-video/test_vpu_idle_policy.cpp native-wifi/test_wifi_power_policy.cpp native-video/test_vpu33_hfi_host.c; do n=$(basename "${x%.*}")
+for x in native-bt/test_bt_h4_dlc.c native-bt/test_bt_h4_madv.c native-video/test_vpu_idle_policy.cpp native-wifi/test_wifi_power_policy.cpp native-video/test_vpu33_hfi_host.c native-usb/test_hub_resume.cpp; do n=$(basename "${x%.*}")
   ( cd "$K/${x%/*}"; S="-g -O1 -fsanitize=address,undefined -I."; case $n in test_bt*) S="$S X1EBtH4.c";; test_vpu33*) S="$S X1EVpu33Hfi.c";; esac
     if [ "${x##*.}" = c ]; then gcc -std=gnu11 -o $D/$n ${x##*/} $S; else g++ -std=c++17 -o $D/$n ${x##*/} $S; fi && $D/$n ) > $D/$n.log 2>&1
   echo $? > $D/$n.rc & done; wait

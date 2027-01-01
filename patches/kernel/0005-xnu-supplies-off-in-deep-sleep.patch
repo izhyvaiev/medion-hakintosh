@@ -1,0 +1,597 @@
+--- a/xnu/osfmk/arm64/x1e_collapse.h
++++ b/xnu/osfmk/arm64/x1e_collapse.h
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * x1e_collapse.h - deep sleep in which the chip also turns its core supply and the memory off.
++ * Three parts would not survive that and first go to rest by themselves: the SSD with its link, the graphics block and
++ * the display block. Each reports it. Only when all three have, and nobody keeps the buses, does the sleep drop the last
++ * bus votes and the core supply. Otherwise it is as shallow as before.
++ * Method, bus list and retention bits after nwjq/Snapdragon-Hackintosh, branch acer/sfa14-11 (patch 0077).
++ * Include from x1e_s2idle.c after the statics it prints.
++ */
++#ifndef _ARM64_X1E_COLLAPSE_H_
++#define _ARM64_X1E_COLLAPSE_H_
++
++#define X1E_COLLAPSE_SSD      1u
++#define X1E_COLLAPSE_GPU      2u
++#define X1E_COLLAPSE_DISPLAY  4u
++#define X1E_COLLAPSE_CORE     8u        /* the core supply itself, needs the three above */
++#define X1E_COLLAPSE_PARTS    7u
++#define X1E_COLLAPSE_MASK     (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_CORE_ARC | \
++	                       X1E_RPMH_MASK_MXC_ARC | X1E_RPMH_MASK_REST)
++
++static uint32_t x1e_collapse_chosen = 15u;      /* debug.x1e_collapse */
++static uint32_t x1e_collapse_active;            /* the same during one deep sleep, 0 outside of it */
++static uint32_t x1e_collapse_rested, x1e_collapse_rested_last, x1e_collapse_full_last;
++static uint32_t x1e_collapse_kept = 1u;         /* bit 0 Wi-Fi, 1 USB-C, 2 video, 3 external display, 4 USB disk */
++static uint32_t x1e_collapse_kept_last;
++static volatile uint32_t *x1e_collapse_gcc;
++static volatile uint32_t *x1e_collapse_wlan;    /* wrapper of the Wi-Fi card's PCIe port */
++static uint32_t x1e_collapse_link[2];           /* that link's state just before the sleep and just after it */
++#define X1E_WLAN_LINK()       (x1e_collapse_wlan != NULL ? (x1e_collapse_wlan[0x1b0u / 4u] & 0x3fu) : 0u)
++#define X1E_WLAN_LINK_L1      0x14u
++
++uint32_t x1e_collapse_want(void) { return os_atomic_load(&x1e_collapse_chosen, relaxed); }
++uint32_t x1e_collapse_now(void) { return os_atomic_load(&x1e_collapse_active, relaxed); }
++uint32_t x1e_collapse_was_full(void) { return x1e_collapse_full_last; }
++void x1e_collapse_parked(uint32_t part) { os_atomic_or(&x1e_collapse_rested, part, relaxed); }
++
++void
++x1e_sleep_keep_buses(uint32_t who, bool keep)
++{
++	if (keep) {
++		os_atomic_or(&x1e_collapse_kept, who, relaxed);
++	} else {
++		os_atomic_andnot(&x1e_collapse_kept, who, relaxed);
++	}
++}
++
++int
++x1e_collapse_set(uint32_t v)
++{
++	if (v > 15u || ((v & X1E_COLLAPSE_CORE) != 0u && (v & X1E_COLLAPSE_PARTS) != X1E_COLLAPSE_PARTS)) {
++		return 22; /* EINVAL */
++	}
++	os_atomic_store(&x1e_collapse_chosen, v, relaxed);
++	return 0;
++}
++
++/* Before the other cores go off: mapping memory needs a working system. */
++static void
++x1e_collapse_setup(void)
++{
++	if (x1e_collapse_gcc == NULL && x1e_collapse_want() != 0u) {
++		x1e_collapse_gcc = (volatile uint32_t *)ml_io_map(0x00100000ULL, 0xa3000u);
++		x1e_collapse_wlan = (volatile uint32_t *)ml_io_map(0x01C08000ULL, 0x1000u);
++	}
++}
++
++/*
++ * Kept through a sleep without core supply only when told so: the registers of the Wi-Fi card's PCIe port and its PHY,
++ * and the memories of the five USB controllers.
++ */
++static void
++x1e_collapse_retain(void)
++{
++	static const struct {
++		uint32_t at, bits;
++	} keep[] = {
++		{ 0x6b004u, 1u << 11 }, { 0x6c000u, 1u << 11 },
++		{ 0x17018u, 3u << 13 }, { 0x29018u, 3u << 13 }, { 0x39018u, 3u << 13 }, { 0xa1018u, 3u << 13 }, { 0xa2018u, 3u << 13 },
++	};
++	for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
++		const uint32_t now = x1e_collapse_gcc[keep[i].at / 4u];
++		if ((now & keep[i].bits) != keep[i].bits) {
++			x1e_collapse_gcc[keep[i].at / 4u] = now | keep[i].bits;
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++x1e_collapse_begin(void)
++{
++	uint32_t v = x1e_collapse_want();
++	if (x1e_collapse_gcc == NULL) {
++		v &= ~X1E_COLLAPSE_CORE;
++	}
++	if ((v & X1E_COLLAPSE_CORE) != 0u) {
++		x1e_collapse_retain();
++	}
++	x1e_collapse_full_last = 0u;
++	os_atomic_store(&x1e_collapse_rested, 0u, relaxed);
++	os_atomic_store(&x1e_collapse_active, v, relaxed);
++}
++
++/* After the last quiesce action: may the core supply go? */
++static bool
++x1e_collapse_ready(void)
++{
++	x1e_collapse_rested_last = os_atomic_load(&x1e_collapse_rested, relaxed);
++	x1e_collapse_kept_last = os_atomic_load(&x1e_collapse_kept, relaxed);
++	/* The card looked at rest when its driver let go of it, some 100 ms ago. A link that moves now would be lost. */
++	x1e_collapse_link[0] = x1e_collapse_link[1] = X1E_WLAN_LINK();
++	if (x1e_collapse_link[0] != X1E_WLAN_LINK_L1) {
++		x1e_collapse_kept_last |= 0x100u;
++	}
++	return (x1e_collapse_now() & X1E_COLLAPSE_CORE) != 0u && x1e_collapse_kept_last == 0u &&
++	       (x1e_collapse_rested_last & X1E_COLLAPSE_PARTS) == X1E_COLLAPSE_PARTS;
++}
++
++/* First thing after the sleep. */
++static void
++x1e_collapse_awake(void)
++{
++	x1e_collapse_link[1] = X1E_WLAN_LINK();
++}
++
++static uint64_t x1e_collapse_cx_ms, x1e_collapse_ddr_ms, x1e_collapse_slept_ms;
++
++static void
++x1e_collapse_report(uint32_t n, uint64_t frq, uint64_t slept_ms)
++{
++	uint64_t ms[3] = { 0 };
++	for (uint32_t i = 0; i < 3u; i++) {
++		ms[i] = ((x1e_aop_wake_snap.soc[i].accumulated - x1e_aop_enter_snap.soc[i].accumulated) * 1000ULL) / frq;
++	}
++	x1e_collapse_cx_ms = ms[1];
++	x1e_collapse_ddr_ms = ms[2];
++	x1e_collapse_slept_ms = slept_ms;
++	printf("[x1e-collapse] suspend %u: chosen %#x at rest %#x kept by %#x, core supply %s, votes %s, off %llu ms, memory off %llu ms of %llu ms, Wi-Fi link %#x -> %#x\n",
++	    n, x1e_collapse_want(), x1e_collapse_rested_last, x1e_collapse_kept_last, x1e_collapse_full_last != 0u ? "released" : "kept",
++	    x1e_rpmh_flush_reason_name(x1e_rpmh_last_flush.reason), ms[1], ms[2], slept_ms, x1e_collapse_link[0], x1e_collapse_link[1]);
++}
++
++size_t
++x1e_collapse_format(char *buf, size_t len)
++{
++	return (size_t)snprintf(buf, len, "chosen=%u rest=%u kept=%u full=%u cx_ms=%llu ddr_ms=%llu slept_ms=%llu kept_now=%u link=%x-%x",
++	    x1e_collapse_want(), x1e_collapse_rested_last, x1e_collapse_kept_last, x1e_collapse_full_last,
++	    x1e_collapse_cx_ms, x1e_collapse_ddr_ms, x1e_collapse_slept_ms, os_atomic_load(&x1e_collapse_kept, relaxed), x1e_collapse_link[0], x1e_collapse_link[1]);
++}
++
++#endif /* _ARM64_X1E_COLLAPSE_H_ */
+--- a/xnu/osfmk/arm64/x1e_rails_now.h
++++ b/xnu/osfmk/arm64/x1e_rails_now.h
+@@ -0,0 +1,134 @@
++/*
++ * x1e_rails_now.h - explicit supply levels and a second wake timer for the deep sleep path.
++ * Include from x1e_s2idle.c after x1e_rpmh_sleep.h. Plain C, no kernel headers, so it also builds on a host.
++ */
++#ifndef _ARM64_X1E_RAILS_NOW_H_
++#define _ARM64_X1E_RAILS_NOW_H_
++
++#include "x1e_rpmh_sleep.h"
++
++#define X1E_LVL_NOMINAL   256u
++#define X1E_LVL_MAX_N     16u
++
++/* Voltage levels of an ARC resource. The auxiliary data is a list of 16-bit levels padded with zeros. */
++static inline uint32_t
++x1e_rails_levels(const volatile uint32_t *w, size_t bytes, uint32_t addr, uint16_t out[X1E_LVL_MAX_N])
++{
++	if (w == NULL || bytes < X1E_CMD_DB_HDR_SIZE || x1e_cmddb_rd32(w, bytes, 4u) != X1E_CMD_DB_MAGIC) {
++		return 0u;
++	}
++	for (uint32_t s = 0; s < X1E_CMD_DB_MAX_SLV; s++) {
++		const size_t so = 8u + (size_t)s * 16u;
++		if (x1e_cmddb_rd16(w, bytes, so) != X1E_CMD_DB_SLV_ARC) {
++			continue;
++		}
++		const size_t hdr = X1E_CMD_DB_HDR_SIZE + (size_t)x1e_cmddb_rd16(w, bytes, so + 2u);
++		const size_t dat = X1E_CMD_DB_HDR_SIZE + (size_t)x1e_cmddb_rd16(w, bytes, so + 4u);
++		const size_t cnt = x1e_cmddb_rd16(w, bytes, so + 6u);
++		if (hdr > bytes || cnt * 24u > bytes - hdr) {
++			continue;
++		}
++		for (size_t e = 0; e < cnt; e++) {
++			const size_t eo = hdr + e * 24u;
++			if (x1e_cmddb_rd32(w, bytes, eo + 16u) != addr) {
++				continue;
++			}
++			const uint32_t len = x1e_cmddb_rd16(w, bytes, eo + 20u);
++			const size_t off = dat + x1e_cmddb_rd16(w, bytes, eo + 22u);
++			uint32_t n = 0u;
++			if (off + len > bytes) {
++				return 0u;
++			}
++			while (n < len / 2u && n < X1E_LVL_MAX_N) {
++				const uint16_t v = x1e_cmddb_rd16(w, bytes, off + 2u * n);
++				if (n > 0u && v == 0u) {
++					break;
++				}
++				out[n++] = v;
++			}
++			return n;
++		}
++	}
++	return 0u;
++}
++
++/* The index an ARC vote takes: the first level that is at least the wanted one. 0 (off) when there is none. */
++static inline uint32_t
++x1e_rails_index(const uint16_t *lv, uint32_t n, uint32_t want)
++{
++	for (uint32_t i = 1; i < n; i++) {
++		if (lv[i] >= want) {
++			return i;
++		}
++	}
++	return 0u;
++}
++
++static inline struct x1e_rpmh_res *
++x1e_rails_find(struct x1e_rpmh_db *db, const char *name)
++{
++	for (uint32_t i = 0; i < db->res_count; i++) {
++		if (x1e_rpmh_streq(db->res[i].name, name)) {
++			return &db->res[i];
++		}
++	}
++	return NULL;
++}
++
++static inline uint32_t
++x1e_rails_max_word(uint32_t a, uint32_t b)
++{
++	const uint32_t xa = a & 0x0FFFC000u, xb = b & 0x0FFFC000u, ya = a & 0x3FFFu, yb = b & 0x3FFFu;
++	return X1E_BCM_VALID_BIT | (xa > xb ? xa : xb) | (ya > yb ? ya : yb);
++}
++
++/* After the scan of the active TCSs and before the flush, interrupts off. Reads memory only, no registers. */
++static inline void
++x1e_rails_prepare(struct x1e_rpmh_db *db, const volatile uint32_t *w, size_t bytes)
++{
++	uint16_t lv[X1E_LVL_MAX_N];
++
++	for (uint32_t i = 0; i < db->res_count; i++) {
++		struct x1e_rpmh_res *r = &db->res[i];
++		r->arc_sleep = 0u;
++		r->arc_wake = 0u;
++		r->skip = 0u;
++		if (r->slv_id != X1E_CMD_DB_SLV_BCM) {
++			continue;
++		}
++		/* A finished request leaves its words behind and their order is unknown: of several, keep the largest. */
++		uint32_t seen = 0u, val = 0u;
++		for (uint32_t b = 0; b < db->boot_word_count; b++) {
++			if (db->boot_words[b].addr != r->addr) {
++				continue;
++			}
++			const uint32_t d = db->boot_words[b].data & ~X1E_BCM_COMMIT_BIT;
++			seen++;
++			if (d != 0u) {
++				val = val != 0u ? x1e_rails_max_word(val, d) : d;
++			}
++		}
++		if (seen != 0u) {
++			r->has_boot_wake = val != 0u ? 1u : 0u;
++			r->boot_wake_val = val;
++		}
++		if (r->cls == X1E_RES_CLS_BCM_MM && r->has_boot_wake == 0u) {
++			r->skip = 1u; /* it would go to 0 asleep with nothing to bring it back */
++		}
++	}
++	/* The main supply comes back at nominal, what USB and PCIe need. */
++	struct x1e_rpmh_res *cx = x1e_rails_find(db, "cx.lvl");
++	if (cx != NULL) {
++		const uint32_t n = x1e_rails_levels(w, bytes, cx->addr, lv);
++		cx->arc_wake = x1e_rails_index(lv, n, X1E_LVL_NOMINAL);
++	}
++}
++
++/* The CPU timer's compare value for one slice, a second wake timer 2 s behind the first. 0 = leave the timers alone. */
++static inline uint64_t
++x1e_rails_deadline(uint64_t now, uint32_t slice_s, uint64_t frq, bool collapsed)
++{
++	return collapsed ? now + ((uint64_t)slice_s + 2u) * frq : 0u;
++}
++
++#endif /* _ARM64_X1E_RAILS_NOW_H_ */
+--- a/xnu/osfmk/arm64/x1e_s2idle.c
++++ b/xnu/osfmk/arm64/x1e_s2idle.c
+@@ -40,6 +40,7 @@
+ 
+ #include <arm64/x1e_s2idle.h>
+ #include <arm64/x1e_rpmh_sleep.h>
++#include <arm64/x1e_rails_now.h>
+ #include <arm64/x1e_pdc_wake.h>
+ #include <arm64/x1e_psci_pd.h>
+ #include <arm64/x1e_s2idle_policy.h>
+@@ -158,6 +159,7 @@
+ extern volatile uint64_t x1e_sys_suspend_hppir;
+ extern volatile uint32_t x1e_sys_suspend_psci_ss3;
+ extern volatile uint32_t x1e_sys_suspend_dryrun;
++extern volatile uint64_t x1e_sys_suspend_cntv_cval;
+ extern volatile uint32_t x1e_native_fb_bar_en;
+ extern void x1e_pd_fb_step(uint32_t slot, uint32_t bgra);
+ 
+@@ -1227,6 +1229,8 @@
+ 	}
+ }
+ 
++#include <arm64/x1e_collapse.h>
++
+ static int
+ x1e_s2idle_enter_native_deep(uint32_t n, int boot, int lid_base,
+     void (*quiesce)(void), void (*active)(void))
+@@ -1243,6 +1247,7 @@
+ 		return X1E_WAKE_NONE;
+ 	}
+ 	printf("[x1e-pd-native] suspend %u begin (boot=%d max_cpu=%d)\n", n, boot, max_cpu);
++	x1e_collapse_setup();
+ 	if (x1e_klog_flush_fn != NULL) {
+ 		x1e_klog_flush_fn();
+ 	}
+@@ -1332,6 +1337,7 @@
+ 	x1e_pd_fb_step(0u, 0xFFFFFFFFu);
+ 	x1e_s2idle_set_phase(3u);
+ 	bool quiesce_done = false;
++	x1e_collapse_begin();
+ 	if (quiesce != NULL) {
+ 		disable_preemption();
+ 		boolean_t q_istate = ml_set_interrupts_enabled(FALSE);
+@@ -1342,6 +1348,8 @@
+ 	}
+ 	uint32_t saved_gicd_en[32] = { 0 };
+ 	uint32_t masked_gicd_regs = x1e_gicd_mask_spis(saved_gicd_en, 32u);
++	const bool collapse = x1e_collapse_ready();
++	const uint32_t votes = collapse ? X1E_COLLAPSE_MASK : x1e_sleep_rpmh_mask;
+ 	const uint64_t cnt0 = x1e_cntvct();
+ 	x1e_aop_stats_capture(x1e_rpmh_stats, &x1e_aop_enter_snap);
+ 
+@@ -1357,8 +1365,9 @@
+ 		disable_preemption();
+ 		boolean_t r_istate = ml_set_interrupts_enabled(FALSE);
+ 		x1e_rpmh_scan_boot_active_tcs(&x1e_rpmh_db_inst, &rpmh_io);
++		x1e_rails_prepare(&x1e_rpmh_db_inst, x1e_cmddb, X1E_CMD_DB_SIZE);
+ 		(void)x1e_rpmh_flush_irqs_off(&rpmh_io, &x1e_rpmh_db_inst,
+-		    x1e_sleep_rpmh_mask, x1e_rpmh_stale, &x1e_rpmh_plan_inst, &x1e_rpmh_last_flush);
++		    votes, x1e_rpmh_stale, &x1e_rpmh_plan_inst, &x1e_rpmh_last_flush);
+ 		ml_set_interrupts_enabled(r_istate);
+ 		enable_preemption();
+ 	}
+@@ -1386,6 +1395,7 @@
+ 	uint32_t pd_ok = 0u, pd_inl = 0u, pd_den = 0u, pd_err = 0u;
+ 	int32_t pd_last_rc = 0;
+ 
++	x1e_collapse_full_last = (collapse && x1e_rpmh_last_flush.reason == X1E_RPMH_FLUSH_OK) ? 1u : 0u;
+ 	for (;;) {
+ 		x1e_gwdt_ping();
+ 		uint64_t now = x1e_cntvct();
+@@ -1415,7 +1425,11 @@
+ 		}
+ 		slices++;
+ 
++		const uint64_t cpu_dl = x1e_rails_deadline(x1e_cntvct(), slice_s, frq,
++		    x1e_collapse_full_last != 0u);
++		x1e_sys_suspend_cntv_cval = cpu_dl;
+ 		(void)armcpu_native_boot_sys_suspend(false, &last_gic_kept, &last_gic_ctlr);
++		x1e_sys_suspend_cntv_cval = 0u;
+ 		x1e_pd_fb_step(8u, 0xFF2266FFu);
+ 
+ 		x1e_qtmr_disarm();
+@@ -1447,6 +1461,9 @@
+ 			reason = X1E_WAKE_POWER_KEY;
+ 			break;
+ 		}
++		if (cpu_dl != 0u && x1e_cntvct() >= cpu_dl) {
++			continue;
++		}
+ 		if (os_atomic_load(&x1e_qtmr_irq_fired, acquire) != 0u) {
+ 			continue;
+ 		}
+@@ -1489,10 +1506,12 @@
+ 	if (quiesce_done && active != NULL) {
+ 		disable_preemption();
+ 		boolean_t a_istate = ml_set_interrupts_enabled(FALSE);
++		x1e_collapse_awake();
+ 		active();
+ 		ml_set_interrupts_enabled(a_istate);
+ 		enable_preemption();
+ 	}
++	os_atomic_store(&x1e_collapse_active, 0u, relaxed);
+ 
+ 	x1e_s2idle_set_phase(6u);
+ 	uint32_t online_back = 0u;
+@@ -1527,6 +1546,7 @@
+ 	printf("[x1e-pd-native] suspend %u woke after %llu.%03llu s (reason=%s slices=%u ok=%u inl=%u den=%u err=%u/rc=%d gic_kept=%u gic_ctlr=%#x back=%#x/%#x)\n",
+ 	    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), slices,
+ 	    pd_ok, pd_inl, pd_den, pd_err, pd_last_rc, last_gic_kept, last_gic_ctlr, online_back, off_mask);
++	x1e_collapse_report(n, frq, ms);
+ 	if (x1e_klog_flush_fn != NULL) {
+ 		x1e_klog_flush_fn();
+ 	}
+--- a/xnu/osfmk/arm64/x1e_rpmh_sleep.h
++++ b/xnu/osfmk/arm64/x1e_rpmh_sleep.h
+@@ -96,7 +96,8 @@
+ #define X1E_RPMH_MASK_ACV_ONLY      (1u << 9)  /* 0x200: opt-in 单独撤除 ACV (0x50068) 并醒后恢复，不联动 DDR_ZERO */
+ #define X1E_RPMH_MASK_MXC_ARC       (1u << 10) /* 0x400: 撤除 mxc.lvl 并醒后恢复（已实测验收） */
+ #define X1E_RPMH_MASK_LNOC_XO2      (1u << 11) /* 0x800: 实测红线禁用 — 撤除 lnoc.lvl / xo2.lvl 同样触发硬重启，sysctl 上限 0x7FF 已拦截 */
+-#define X1E_RPMH_MASK_WRITE_ANY     (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ADSP_ARC | X1E_RPMH_MASK_MMCX | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_XO_ARC | X1E_RPMH_MASK_CORE_ARC | X1E_RPMH_MASK_ACV_ONLY | X1E_RPMH_MASK_MXC_ARC | X1E_RPMH_MASK_LNOC_XO2)
++#define X1E_RPMH_MASK_REST          (1u << 12) /* 0x1000: the buses only the firmware voted for: off asleep, lowest clock after it */
++#define X1E_RPMH_MASK_WRITE_ANY     (X1E_RPMH_MASK_REST | X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ADSP_ARC | X1E_RPMH_MASK_MMCX | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_XO_ARC | X1E_RPMH_MASK_CORE_ARC | X1E_RPMH_MASK_ACV_ONLY | X1E_RPMH_MASK_MXC_ARC | X1E_RPMH_MASK_LNOC_XO2)
+ #define X1E_RPMH_XO_WAKE_LEVEL      3u         /* Linux clk-rpmh.c bi_tcxo ("xo.lvl") 唤醒恢复值 */
+ #define X1E_RPMH_MM_ARC_WAKE_LEVEL  6u         /* mmcx.lvl / mxc.lvl 无 boot 快照时的保底唤醒恢复档位 */
+ 
+@@ -132,6 +133,7 @@
+ #define X1E_RES_CLS_BCM_ACV         9u
+ #define X1E_RES_CLS_ARC_MXC         10u
+ #define X1E_RES_CLS_ARC_LNOC_XO2    11u
++#define X1E_RES_CLS_BCM_REST        12u
+ 
+ /* AOP SoC 与 DDR 统计常量 (Linux drivers/soc/qcom/qcom_stats.c) */
+ #define X1E_AOP_SOC_OFF             0x48u
+@@ -165,7 +167,10 @@
+ 	uint8_t  vcd;
+ 	uint8_t  cls;
+ 	uint8_t  has_boot_wake;
++	uint8_t  skip;
+ 	uint32_t boot_wake_val;
++	uint32_t arc_sleep;
++	uint32_t arc_wake;
+ };
+ 
+ struct x1e_rpmh_boot_word {
+@@ -386,6 +391,12 @@
+ 		if (x1e_rpmh_streq(name, "SN4")) {
+ 			return X1E_RES_CLS_BCM_HLOS;
+ 		}
++		static const char *const rest[] = { "SN1", "SN2", "SN3", "PC0", "CN1", "CE0", "CO0", "LP0" };
++		for (size_t i = 0; i < sizeof(rest) / sizeof(rest[0]); i++) {
++			if (x1e_rpmh_streq(name, rest[i])) {
++				return X1E_RES_CLS_BCM_REST;
++			}
++		}
+ 		return X1E_RES_CLS_OTHER;
+ 	}
+ 	if (slv_id == X1E_CMD_DB_SLV_ARC) {
+@@ -604,7 +615,8 @@
+ 	}
+ 
+ 	/* 1. 收集选中的 BCM 条目并按 VCD 升序分组写入（防止同一 VCD 被截断跨 TCS） */
+-	if ((mask & (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ACV_ONLY)) != 0u) {
++	if ((mask & (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ACV_ONLY | X1E_RPMH_MASK_REST)) != 0u) {
++		const bool want_rest = (mask & X1E_RPMH_MASK_REST) != 0u;
+ 		const bool want_core_bcm = (mask & X1E_RPMH_MASK_BCM) != 0u;
+ 		const bool want_mm_bcm = (mask & X1E_RPMH_MASK_MM_BCM) != 0u;
+ 		const bool want_ddr_zero = (mask & X1E_RPMH_MASK_DDR_ZERO) != 0u;
+@@ -618,7 +630,7 @@
+ 			}
+ 			bool want = false;
+ 			if (r->cls == X1E_RES_CLS_BCM_MM) {
+-				want = want_mm_bcm;
++				want = want_mm_bcm && r->skip == 0u;
+ 			} else if (r->cls == X1E_RES_CLS_BCM_ACV) {
+ 				want = want_acv;
+ 			} else if (r->cls == X1E_RES_CLS_BCM_DDR) {
+@@ -627,6 +639,8 @@
+ 				want = want_core_bcm;
+ 			} else if (r->cls == X1E_RES_CLS_BCM_HLOS) {
+ 				want = want_core_bcm && (r->has_boot_wake != 0u);
++			} else if (r->cls == X1E_RES_CLS_BCM_REST) {
++				want = want_rest;
+ 			}
+ 			if (!want) {
+ 				continue;
+@@ -669,9 +683,10 @@
+ 				const bool is_ddr = (r->cls == X1E_RES_CLS_BCM_DDR);
+ 				const bool is_keep = (r->cls == X1E_RES_CLS_BCM_KEEPALIVE);
+ 				const bool is_hlos = (r->cls == X1E_RES_CLS_BCM_HLOS);
++				const bool is_rest = (r->cls == X1E_RES_CLS_BCM_REST);
+ 				bool want = false;
+ 				if (is_mm) {
+-					want = want_mm_bcm;
++					want = want_mm_bcm && r->skip == 0u;
+ 				} else if (is_acv) {
+ 					want = want_acv;
+ 				} else if (is_ddr) {
+@@ -680,6 +695,8 @@
+ 					want = want_core_bcm;
+ 				} else if (is_hlos) {
+ 					want = want_core_bcm && (r->has_boot_wake != 0u);
++				} else if (is_rest) {
++					want = want_rest;
+ 				}
+ 				if (!want) {
+ 					continue;
+@@ -708,9 +725,9 @@
+ 				 * WAKE 集合：全部被编程的 BCM 均恢复 UEFI 活跃原票（或保底票 vx=1, vy=1）；
+ 				 * 同 VCD 非尾项 (commit=0) resp_req=0，同 VCD 尾项 (commit=1) 稍后置 resp_req=1。
+ 				 */
+-				if (is_ddr || is_acv || is_keep || r->has_boot_wake != 0u) {
+-					uint32_t wval = (r->has_boot_wake != 0u) ? r->boot_wake_val :
+-					    X1E_BCM_TCS_CMD(0u, 1u, 1u, 1u);
++				if (is_ddr || is_acv || is_keep || is_rest || r->has_boot_wake != 0u) {
++					uint32_t wval = (r->has_boot_wake != 0u) ? r->boot_wake_val : is_rest ?
++					    X1E_BCM_TCS_CMD(0u, 1u, 0u, 1u) : X1E_BCM_TCS_CMD(0u, 1u, 1u, 1u);
+ 					if (wn < X1E_TCS_MAX_CMDS) {
+ 						w_grp[wn++] = (struct x1e_rpmh_cmd){
+ 							.addr = r->addr,
+@@ -787,7 +804,10 @@
+ 			}
+ 		} else if (r->cls == X1E_RES_CLS_ARC_CORE && (mask & X1E_RPMH_MASK_CORE_ARC) != 0u) {
+ 			want = true;
+-			if (r->has_boot_wake != 0u && r->boot_wake_val != 0u) {
++			if (r->arc_wake != 0u) {
++				need_wake = true;
++				wake_val = r->arc_wake;
++			} else if (r->has_boot_wake != 0u && r->boot_wake_val != 0u) {
+ 				need_wake = true;
+ 				wake_val = r->boot_wake_val;
+ 			}
+@@ -797,7 +817,7 @@
+ 		}
+ 		struct x1e_rpmh_cmd scmd = {
+ 			.addr = r->addr,
+-			.data = 0u,
++			.data = r->arc_sleep,
+ 			.resp_req = 0u,
+ 			.vcd = 0u,
+ 			.is_bcm = 0u,
+--- a/xnu/osfmk/arm64/cpu.c
++++ b/xnu/osfmk/arm64/cpu.c
+@@ -92,6 +92,7 @@
+ volatile uint64_t x1e_sys_suspend_hppir = 0;
+ volatile uint32_t x1e_native_fb_bar_en = 0;
+ volatile uint32_t x1e_sys_suspend_dryrun = 0;
++volatile uint64_t x1e_sys_suspend_cntv_cval = 0;
+ volatile uint32_t x1e_sys_suspend_park_en = 2;
+ volatile uint64_t x1e_sys_suspend_park_cnt = 0;
+ volatile uint64_t x1e_sys_suspend_vctl = 0;
+@@ -209,6 +210,10 @@
+ 		x1e_sys_suspend_entry = 0;
+ 		x1e_resume_in_place(cdp);
+ 	}
++	if (x1e_sys_suspend_cntv_cval != 0u) {
++		__asm__ volatile ("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb"
++		    : : "r"(x1e_sys_suspend_cntv_cval), "r"(1ULL) : "memory");
++	}
+ 	if (x1e_sys_suspend_psci_ss3 != 0u) {
+ 		/* R4.0: 复用同一套原生冷恢复链路，单变量测试 PSCI_CPU_SUSPEND(domain_ss3) 是否触发 DDR LPM / CXSD */
+ 		const uint64_t ss3_st = (x1e_sys_suspend_psci_ss3 == 2u) ? 0x0200C354ULL : 0x4200C354ULL;
+@@ -234,6 +239,9 @@
+ 		x1e_sys_suspend_result = (int64_t)(int32_t)(uint32_t)x0;
+ 	}
+ 	/* 若 EL3 内联返回（被拒或有 pending IRQ），在 Slot 2 画暗红色块以区别冷唤醒亮黄 */
++	if (x1e_sys_suspend_cntv_cval != 0u) {
++		__asm__ volatile ("msr cntv_ctl_el0, xzr\n\tisb" : : : "memory");
++	}
+ 	x1e_pd_fb_step(2u, 0xFFAA0000u);
+ 	x1e_sys_suspend_entry = 0;
+ 	x1e_resume_in_place(cdp);
+--- a/xnu/bsd/dev/arm64/sysctl.c
++++ b/xnu/bsd/dev/arm64/sysctl.c
+@@ -699,6 +699,31 @@
+ SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_psci,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_debug_x1e_sleep_psci, "I", "basic sleep: 0 = WFI, 1 = firmware core state");
++
++extern uint32_t x1e_collapse_want(void);
++extern int      x1e_collapse_set(uint32_t value);
++extern size_t   x1e_collapse_format(char *buf, size_t len);
++static int
++sysctl_debug_x1e_collapse SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int val = (int)x1e_collapse_want();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) return err;
++	return x1e_collapse_set((uint32_t)val);
++}
++static int
++sysctl_debug_x1e_collapse_last SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char text[192];
++	(void)x1e_collapse_format(text, sizeof(text));
++	return SYSCTL_OUT(req, text, strlen(text) + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_collapse, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_collapse, "I", "at rest in deep sleep: 1 SSD, 2 graphics, 4 display, 15 = these and the core supply");
++SYSCTL_PROC(_debug, OID_AUTO, x1e_collapse_last, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_collapse_last, "A", "how the last deep sleep went");
+ #endif /* defined(__arm64__) && defined(BCM2837) */
+ 
+ 

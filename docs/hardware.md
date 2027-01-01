@@ -17,7 +17,7 @@ Measured on one MEDION 14 S1 Elite with 32 GB, mostly from a live Ubuntu session
 | Webcam | Sunplus `1bcf:28c4` on `usb_2`, a controller with only **one** interrupter |
 | Fingerprint reader | `3274:9003`, no driver outside Windows |
 | Battery | 49 Wh |
-| Ports | One USB-C (also the charger), USB-A, HDMI, headphone jack |
+| Ports | One USB-C (also the charger), two USB-A, HDMI, headphone jack. The right USB-A port is behind an internal hub (`05e3:0610` for USB 2, `05e3:0626` for USB 3) together with the fingerprint reader, the left one has its own line |
 
 ## Is yours the same?
 

@@ -20,13 +20,13 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Speakers, built-in microphones | ✅ | Microphone quality is average |
 | Headphone jack with headset microphone | ✅ | Own driver, separate devices, switches when plugged in. About 10 ms from microphone to ear |
 | Webcam | ✅ | Own fix. The laptop has a hardware switch that hides the camera completely |
-| USB-A, USB-C, USB sticks, mouse | ✅ | |
+| USB-A (both), USB-C, USB sticks, mouse | ✅ | |
 | Keyboard, touchpad gestures | ✅ | A firm press is a left click, bottom right or two fingers is a right click |
 | Battery level, power saving | ✅ | Empty desktop 5.9 W, YouTube in 1080p 10.2 W (24.7 W without the patches), see [power](docs/power.md) |
 | Clock | ✅ | Read from the hardware clock |
 | YouTube, Telegram, FarPlay | ✅ | Telegram needs a rebuilt graphics driver |
 | Netflix | ⚠️ | In Vivaldi. Not in Safari (error S7706), and there is no plan to change that |
-| Sleep, closing the lid | ✅ | Closed lid sleeps at about 1.7 W, opening it wakes. Windows needs 0.2 W, see [sleep](docs/sleep.md) |
+| Sleep, closing the lid | ✅ | Closed lid sleeps at about 0.54 W, opening it wakes. Windows needs 0.2 W, see [sleep](docs/sleep.md) |
 | Fingerprint reader | ❌ | No driver |
 | HDMI, external screens, USB4/Thunderbolt, NPU, AirDrop | ❔ | Not tested on this laptop |
 | macOS updates, Apple Account | ⛔ | Keep updates off: the kernel only fits this exact build. Signing in is not tested |

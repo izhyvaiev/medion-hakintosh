@@ -11,6 +11,7 @@ This port exists because others published their work. Fixes that are not specifi
 | Wi-Fi power save | [Ath12kWifi #34](https://github.com/UniXNU/Ath12kWifi/pull/34) | ath12kwifi/0001 | |
 | Controllers with one interrupter | [Snapdragon-Hackintosh #266](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/266) | part of 0003 | Build switch, off by default. Glue code rewritten |
 | Headphone jack | [Snapdragon-Hackintosh #267](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/267) | 0006 | Build switch, off by default. Separate sound plug-in |
+| Sound of an external screen | [Snapdragon-Hackintosh #272](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/272) | part of 0044 | Build switch, off by default. Separate sound plug-in |
 
 Not offered:
 
@@ -21,7 +22,7 @@ Not offered:
 - **Video (0012, 0014 to 0016):** in daily use on the Medion since 29 December 2026, not offered yet.
 - **Mice behind a USB 2 hub (0022):** not offered yet, but the fault is in the shared code and affects every laptop with an internal hub.
 - **Sleep (0018 to 0021, 0023, kernel/0003 and 0005):** mostly the work of others for the Yoga and the Acer. New here are the USB part, the empty USB-C port and the Medion wiring. Not offered yet.
-- **External screens (0044):** the basis is upstream's own work. New here are HDMI, two lanes with USB 3, the connection service in the kernel, and the sound. Not offered yet.
+- **External screens (0044):** the basis is upstream's own work. New here are HDMI, two lanes with USB 3, the connection service in the kernel, and the sound. The sound is offered (#272). Two lanes are not, because [#271](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/271) and [#60](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/60) already do that. HDMI needs the wiring of this laptop.
 - **Events instead of looking (0045):** not offered yet.
 - **Best fit (macos-droidvm):** only helps this set of drivers.
 

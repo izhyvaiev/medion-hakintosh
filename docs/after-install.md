@@ -31,6 +31,10 @@ Headphones and headset microphone appear as devices of their own when you plug t
 
 `sudo bash ~/medion/delay.sh 83` (79 = safest, 83 = shortest, the default at every start). Without a number it measures which level is clean on your laptop. If 83 crackles, use 82.
 
+## External screen
+
+Plug it in; there is nothing to install besides the sound plug-in from `headphones.sh`. See [external screens](external-screens.md).
+
 ## Video
 
 Without the helper, every video is decoded by the processor: it works, but it is warm and loud. `video.sh` needs the folder `video` that `scripts/build/6-video.sh` makes. It plays eight test clips, compares every single picture with a software decoder, and installs the helper only if H.264, VP9 and AV1 are right. If writing straight into the app's pictures fails, it tries again with copying. All eight clips were identical here.

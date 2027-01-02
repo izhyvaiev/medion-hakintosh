@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: izhyvaiev <webivanz@gmail.com>
+Date: Sat, 2 Jan 2027 10:09:30 +0000
+Subject: [PATCH] power: lid, HDMI plug and sound devices wait for events
+
+The lid and the HDMI plug were read 20 times a second. They now use the interrupt that the keyboard and touchpad share, with a
+look every 5 s for safety. If interrupts stay away three times, the old way comes back; during sleep nothing changes. The sound
+plug-in asked 5 times a second for headphones; it now waits in the kernel (plug-in 2.5, older kernels are still asked).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-audio/MedionScreenSound.h          |  1 +
+ tools/stage1-kc/native-audio/X1EAudioAbi.h    |  2 +
+ tools/stage1-kc/native-audio/X1EAudioEngine.h | 21 +++++++-
+ tools/stage1-kc/native-audio/hal/Info.plist   |  4 +-
+ .../native-audio/hal/X1EAudioPlugIn.c         | 10 ++--
+ .../stage1-kc/native-display/MedionExternal.h | 15 ++++--
+ tools/stage1-kc/native-display/MedionPins.h   | 22 +++++++++
+ .../native-display/X1EGopDisplay.cpp          | 48 ++++++++++++++++---
+ .../native-display/X1EPlatformShared.h        |  4 ++
+ .../native-display/test_medion_pins.cpp       | 38 +++++++++++++++
+ tools/stage1-kc/native-input/SnapI2CHID.cpp   | 27 +++++++++++
+ .../stage1-kc/native-input/SnapI2CHID/bus.cpp |  1 +
+ tools/stage1-kc/native-input/X1ETlmmHidIrq.h  | 16 ++++++-
+ 13 files changed, 189 insertions(+), 20 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/MedionPins.h
+ create mode 100644 tools/stage1-kc/native-display/test_medion_pins.cpp
+
+diff --git a/tools/stage1-kc/native-audio/MedionScreenSound.h b/tools/stage1-kc/native-audio/MedionScreenSound.h
+index bc760c8..2f309dd 100644
+--- a/tools/stage1-kc/native-audio/MedionScreenSound.h
++++ b/tools/stage1-kc/native-audio/MedionScreenSound.h
+@@ -184,6 +184,7 @@ static void screenService() // from the worker loop
+             for (uint32_t i = 0; i < sizeof(gScreen.name); i++) gScreenShared->name[i] = gScreen.name[i];
+             __atomic_store_n(&gScreenShared->plug, link, __ATOMIC_RELEASE);
+             __atomic_add_fetch(&gScreenShared->plug_seq, 1u, __ATOMIC_ACQ_REL);
++            plugTell();
+         }
+     }
+     const bool want = link && (__atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) & 16u);
+diff --git a/tools/stage1-kc/native-audio/X1EAudioAbi.h b/tools/stage1-kc/native-audio/X1EAudioAbi.h
+index 6ec5fa9..2e156e3 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioAbi.h
++++ b/tools/stage1-kc/native-audio/X1EAudioAbi.h
+@@ -84,6 +84,8 @@ typedef struct {
+ enum { X1EAudioMemoryScreenOutput = 5 };
+ enum { X1EAudioStartScreenOutput = 8, X1EAudioStopScreenOutput = 9 };
+ enum { X1EAudioScreenNothing = 0, X1EAudioScreenUsbC = 1, X1EAudioScreenHdmi = 3 };
++/* Returns when a plug_seq differs from the two given (jack, screen), after a minute at the latest. Older kernels refuse it. */
++enum { X1EAudioWaitPlug = 10 };
+ #define X1E_AUDIO_SCREEN_OFFSET  3328u
+ #define X1E_AUDIO_SCREEN_MAGIC   0x58534352u
+ #define X1E_AUDIO_SCREEN_VERSION 1u
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index f1c1aa6..d56c8c7 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -1701,6 +1701,8 @@ struct JackCtx {
+     char text[1400];
+ };
+ static JackCtx *gJack = nullptr;
++static uint32_t gPlugEvent = 0u;                                     // the plug-in waits here
++static void plugTell() { thread_wakeup(reinterpret_cast<event_t>(&gPlugEvent)); }
+ static IOBufferMemoryDescriptor *gJackOutDesc = nullptr, *gJackInDesc = nullptr;
+ static int16_t *gJackOut = nullptr, *gJackIn = nullptr;
+ static X1EAudioJack *gJackShared = nullptr;
+@@ -1811,6 +1813,7 @@ static void jackPublish()
+     if (gJackShared->plug == type) return;
+     __atomic_store_n(&gJackShared->plug, type, __ATOMIC_RELEASE);
+     __atomic_add_fetch(&gJackShared->plug_seq, 1u, __ATOMIC_ACQ_REL);
++    plugTell();
+ }
+ 
+ static bool jackGraphCmd(uint32_t op, bool mic)
+@@ -2151,6 +2154,7 @@ static void jackRequest(uint32_t req)
+         jackStopAll();                               // the worker starts them again with the new blocks
+         jackDelay(req - 78u);
+         if (gJackShared->plug) __atomic_add_fetch(&gJackShared->plug_seq, 1u, __ATOMIC_ACQ_REL);
++        plugTell();
+         jackText("DELAY");
+     } else if (req == 71u) {
+         if (c.forced && c.state == kJackReady) { c.forced = 0u; jackDown("RESTART", kJackOff); }
+@@ -2502,7 +2506,21 @@ public:
+         *options = 0;
+         return kIOReturnSuccess;
+     }
+-    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *,
++    static IOReturn waitPlug(const IOExternalMethodArguments *args) {
++        using namespace x1e_audio;
++        if (!args || args->scalarInputCount != 2u) return kIOReturnBadArgument;
++        uint64_t end = 0;
++        clock_interval_to_deadline(60u, kSecondScale, &end);
++        for (;;) {
++            assert_wait_deadline(reinterpret_cast<event_t>(&gPlugEvent), THREAD_ABORTSAFE, end);
++            const bool moved = (gJackShared && __atomic_load_n(&gJackShared->plug_seq, __ATOMIC_ACQUIRE) != uint32_t(args->scalarInput[0])) ||
++                               (gScreenShared && __atomic_load_n(&gScreenShared->plug_seq, __ATOMIC_ACQUIRE) != uint32_t(args->scalarInput[1]));
++            if (moved || mach_absolute_time() >= end) { clear_wait(current_thread(), THREAD_AWAKENED); return kIOReturnSuccess; }
++            const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
++            if (r == THREAD_INTERRUPTED || r == THREAD_RESTART) return kIOReturnAborted;
++        }
++    }
++    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                             IOExternalMethodDispatch *, OSObject *, void *) override {
+         switch (selector) {
+         case X1EAudioStartOutput: __atomic_or_fetch(&x1e_audio::gEng.halWant, 1u, __ATOMIC_ACQ_REL); break;
+@@ -2515,6 +2533,7 @@ public:
+         case X1EAudioStopJackInput:   __atomic_and_fetch(&x1e_audio::gEng.halWant, ~8u, __ATOMIC_ACQ_REL); break;
+         case X1EAudioStartScreenOutput: __atomic_or_fetch(&x1e_audio::gEng.halWant, 16u, __ATOMIC_ACQ_REL); break;
+         case X1EAudioStopScreenOutput:  __atomic_and_fetch(&x1e_audio::gEng.halWant, ~16u, __ATOMIC_ACQ_REL); break;
++        case X1EAudioWaitPlug: return waitPlug(args);
+         default: return kIOReturnBadArgument;
+         }
+         if (x1e_audio::gEng.lock) {
+diff --git a/tools/stage1-kc/native-audio/hal/Info.plist b/tools/stage1-kc/native-audio/hal/Info.plist
+index 2caafb5..deba18e 100644
+--- a/tools/stage1-kc/native-audio/hal/Info.plist
++++ b/tools/stage1-kc/native-audio/hal/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>BNDL</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.4</string>
++	<string>2.5</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+ 	</array>
+ 	<key>CFBundleVersion</key>
+-	<string>6</string>
++	<string>7</string>
+ 	<key>CFPlugInFactories</key>
+ 	<dict>
+ 		<key>E1A8D5C2-4B73-4F21-9A60-8C3D2E1F4A77</key>
+diff --git a/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c b/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c
+index 72d6362..f864ada 100644
+--- a/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c
++++ b/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c
+@@ -318,11 +318,11 @@ static Boolean followScreen(void) {
+ 
+ static void *watchJack(void *unused) {
+     (void)unused;
+-    UInt32 round = 0;
+-    for (;; ++round) {
+-        usleep(200000);
++    Boolean told = false; /* the kernel says when something changes; an older one has to be asked 5 times a second */
++    for (;;) {
++        if (!told) usleep(gControl ? 200000 : 2000000);
+         if (!gControl) { /* the kernel side comes up later than this plug-in: ask every 2 s */
+-            if (round % 10u == 0) { pthread_mutex_lock(&gLock); (void)connectService(); pthread_mutex_unlock(&gLock); }
++            pthread_mutex_lock(&gLock); (void)connectService(); pthread_mutex_unlock(&gLock);
+             continue;
+         }
+         if (!gJack && !gScreen) return NULL;
+@@ -335,6 +335,8 @@ static void *watchJack(void *unused) {
+             os_log(OS_LOG_DEFAULT, "X1EAudioHAL: jack change %u, plug %u, screen change %u, plug %u", gShownSeq, gShownPlug, gScreenSeq, gScreenPlug);
+             gHost->PropertiesChanged(gHost, kPlugIn, 2, list);
+         }
++        const uint64_t shown[2] = { gShownSeq, gScreenSeq };
++        told = IOConnectCallScalarMethod(gConnect, X1EAudioWaitPlug, shown, 2, NULL, NULL) == KERN_SUCCESS;
+     }
+ }
+ 
+diff --git a/tools/stage1-kc/native-display/MedionExternal.h b/tools/stage1-kc/native-display/MedionExternal.h
+index d189f4c..cc8830e 100644
+--- a/tools/stage1-kc/native-display/MedionExternal.h
++++ b/tools/stage1-kc/native-display/MedionExternal.h
+@@ -122,14 +122,18 @@ static void medionExtThread(void *, wait_result_t)
+     }
+ }
+ 
+-// From the lid check, 20 times a second: one register read.
+-static void medionHdmiLook()
++// From the lid check. True: nothing is moving, and gMedionPin[1] says which level to wait for.
++static bool medionHdmiLook()
+ {
+     static volatile uint32_t *pin = nullptr;
+     static IOMemoryMap *map = nullptr;
+-    if (!gMedionExtLock || medionExtSleeping() || !gX1EBattLock) return;
+-    if (!pin && !(pin = medionMap(0x0F100000ULL + 126ULL * 0x1000ULL, 0x1000u, &map))) return;
+-    if (!gMedionHdmiPlug.look((pin[1] & 1u) != 0u)) return;
++    if (!gMedionExtLock || medionExtSleeping() || !gX1EBattLock) return true;
++    if (!pin && !(pin = medionMap(0x0F100000ULL + 126ULL * 0x1000ULL, 0x1000u, &map))) return true;
++    if (!gMedionHdmiPlug.look((pin[1] & 1u) != 0u)) {
++        gMedionPin[1].regs = pin;
++        gMedionPin[1].next = !gMedionHdmiPlug.in;
++        return gMedionHdmiPlug.count == 0u;
++    }
+     gMedionHdmiCfg = pin[0];
+     const bool in = gMedionHdmiPlug.in;
+     IOLockLock(gX1EBattLock);                                     // the lock of the USB-C port reports
+@@ -137,6 +141,7 @@ static void medionHdmiLook()
+     IOLockUnlock(gX1EBattLock);
+     IOLog("[medion-ext] HDMI %s (pin %#x)\n", in ? "plugged in" : "unplugged", pin[0]);
+     medionExtWake();
++    return false;
+ }
+ 
+ // Sleep: the link is taken down in order and made again after the wake, so that the laptop sleeps as deep as without a screen.
+diff --git a/tools/stage1-kc/native-display/MedionPins.h b/tools/stage1-kc/native-display/MedionPins.h
+new file mode 100644
+index 0000000..ceadde2
+--- /dev/null
++++ b/tools/stage1-kc/native-display/MedionPins.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Lid switch and HDMI plug: when to look again. Interrupts while nothing moves, every 50 ms while something does, during sleep and
++// when interrupts do not work. No hardware access here (test_medion_pins.cpp).
++#pragma once
++#include <stdint.h>
++namespace medionpins {
++static constexpr uint32_t kLookMs = 50u, kRestMs = 5000u, kQuiet = 4u, kMisses = 3u;
++struct Watch {
++    uint32_t quiet = 0u, misses = 0u;
++    bool resting = false;          // the last look ended with interrupts armed
++    // settled: every pin reads what has already been acted on. True: arm the pins and rest.
++    bool look(bool settled, bool fired, bool sleeping)
++    {
++        if (fired) misses = 0u;
++        else if (resting && !settled && !sleeping && misses < kMisses) ++misses;       // it moved and no interrupt came
++        resting = false;
++        quiet = settled && !fired && !sleeping ? (quiet < kQuiet ? quiet + 1u : kQuiet) : 0u;
++        return quiet >= kQuiet && misses < kMisses;
++    }
++    uint32_t armed(bool ok) { resting = ok; if (!ok) quiet = 0u; return ok ? kRestMs : kLookMs; }
++};
++} // namespace medionpins
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index bd6a016..b98c6cb 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -5091,14 +5091,19 @@ static uint32_t gX1ELidCloses = 0, gX1ELidOpens = 0;
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, const_cast<int *>(&gX1ELidMode), 0,
+                   sysctl_handle_int, "I", "closing the lid: 0 ignored, 1 panel light off, 2 also tell macOS");
+ 
++#include "MedionPins.h"
++static medionpins::Watch gMedionPins;                     // only touched by x1eLidPollTick
++static struct { uint32_t pin; volatile uint32_t *regs; int slot; bool next; } gMedionPin[2] = { { 92u, nullptr, -1, false }, { 126u, nullptr, -1, false } };   // lid, HDMI
++static volatile uint32_t gMedionPinFired = 0u;
++static uint32_t gMedionPinLooks = 0u, gMedionPinIrqs = 0u;
+ static int x1eLidStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+     XnuDisplay *d = gX1EDisplay;
+     X1EPlatformShared *shared = x1ePlatformShared();
+-    char b[160];
+-    snprintf(b, sizeof(b), "mode=%d raw=%d open=%d told=%d dark=%d closes=%u opens=%u screen=%d light=%u saved=%u saver=%u", gX1ELidMode,
++    char b[260];
++    snprintf(b, sizeof(b), "mode=%d raw=%d open=%d told=%d dark=%d closes=%u opens=%u screen=%d light=%u saved=%u saver=%u looks=%u interrupts=%u missed=%u", gX1ELidMode,
+              x1eReadLidOpenRaw(), gX1ELid.open, gX1ELid.told, gX1ELidDark, gX1ELidCloses, gX1ELidOpens, d && d->displayOn(),
+-             gX1EBrightnessRaw, gX1EBrightnessSavedRaw, shared ? shared->batterySaver : 0u);
++             gX1EBrightnessRaw, gX1EBrightnessSavedRaw, shared ? shared->batterySaver : 0u, gMedionPinLooks, gMedionPinIrqs, gMedionPins.misses);
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+@@ -5118,10 +5123,18 @@ static void x1eLidDark(bool dark)
+     }
+ }
+ 
+-static void medionHdmiLook();                             // MedionExternal.h
++static bool medionHdmiLook();                             // MedionExternal.h
++static void medionPinsKick() { if (gX1ELidPollCall) thread_call_enter(gX1ELidPollCall); }
++static void medionPinFired(void *) { __atomic_store_n(&gMedionPinFired, 1u, __ATOMIC_RELEASE); medionPinsKick(); }
+ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+ {
+-    medionHdmiLook();
++    X1EPlatformShared *pinShared = x1ePlatformShared();
++    const bool pinSleep = pinShared && __atomic_load_n(&pinShared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
++    for (auto &p : gMedionPin) if (p.slot >= 0) { pinShared->pinOffFn(p.slot, pinSleep); if (pinSleep) p.slot = -1; }     // asleep: pins as the firmware set them
++    const bool pinFired = __atomic_exchange_n(&gMedionPinFired, 0u, __ATOMIC_ACQ_REL) != 0u;
++    gMedionPinLooks++;
++    if (pinFired) gMedionPinIrqs++;
++    const bool hdmiQuiet = medionHdmiLook();
+     const int curOpen = x1eReadLidOpenRaw();
+     __atomic_store_n(&gX1ELidOpenCached, curOpen, __ATOMIC_RELEASE);
+     X1EPlatformShared *shared = x1ePlatformShared();
+@@ -5145,11 +5158,29 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+         }
+     }
+ 
++    // Nothing moving: wait for an interrupt of the two pins. They are armed for the other level, so a change in between is not lost.
++    const bool lidQuiet = gX1ELidReg && (curOpen != 0) == gX1ELid.open && !gX1ELid.streak && !__atomic_load_n(&gMedionLidRetell, __ATOMIC_ACQUIRE);
++    uint32_t wait = medionpins::kLookMs;
++    const bool rest = gMedionPins.look(lidQuiet && hdmiQuiet, pinFired, pinSleep || sleeping);
++    if (rest) {
++        gMedionPin[0].regs = gX1ELidReg;
++        gMedionPin[0].next = !gX1ELid.open;
++        auto *const watch = pinShared ? __atomic_load_n(&pinShared->pinWatchFn, __ATOMIC_ACQUIRE) : nullptr;   // published last
++        bool ok = watch != nullptr;
++        for (auto &p : gMedionPin) {
++            if (ok && p.regs && p.slot < 0) p.slot = watch(p.pin, p.regs, medionPinFired, nullptr);
++            if (p.regs && p.slot < 0) ok = false;
++        }
++        wait = gMedionPins.armed(ok);
++    }
+     if (gX1ELidPollCall) {
+         uint64_t dl = 0;
+-        clock_interval_to_deadline(50u, kMillisecondScale, &dl);
++        clock_interval_to_deadline(wait, kMillisecondScale, &dl);
+         thread_call_enter_delayed(gX1ELidPollCall, dl);
+     }
++    bool armed = true;                                    // last, so that an interrupt shortens the wait just set
++    if (rest && gMedionPins.resting) for (auto &p : gMedionPin) if (p.regs) armed = pinShared->pinArmFn(p.slot, p.next) && armed;
++    if (!armed) { (void)gMedionPins.armed(false); medionPinFired(nullptr); }
+ }
+ 
+ static volatile int32_t gMedionPanelSleep = 1;    // 1 = stop the picture signal while the screen is off
+@@ -5213,6 +5244,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+         if (shared) {
+             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
+             thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&shared->systemSleeping)));   // the USB guardian
++            medionPinsKick();
+             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))
+                 hidFn();
+             if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
+@@ -5281,6 +5313,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+         if (shared)
+             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
+         if (!lidOpen) __atomic_store_n(&gMedionLidRetell, 1u, __ATOMIC_RELEASE);     // still closed: macOS shall go back to sleep
++        medionPinsKick();
+         if (x1e_sleep_enabled() && lidOpen) {
+             if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+                 rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened);
+@@ -5420,11 +5453,12 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     if (!gX1ESleepNotifier)
+         gX1ESleepNotifier = registerPrioritySleepWakeInterest(x1eSystemSleepWakeHandler, nullptr, nullptr);
+     if (!gX1ELidPollCall)
+-        gX1ELidPollCall = thread_call_allocate(x1eLidPollTick, nullptr);
++        gX1ELidPollCall = thread_call_allocate_with_options(x1eLidPollTick, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+     if (gX1ELidPollCall)
+         x1eLidPollTick(nullptr, nullptr);
+     medionSleepOn();
+     medionExtStart();
++    medionPinsKick();
+     {
+         uint32_t battMode = 0;
+         uint32_t qrtrProbe = 0;
+diff --git a/tools/stage1-kc/native-display/X1EPlatformShared.h b/tools/stage1-kc/native-display/X1EPlatformShared.h
+index b2f7815..0c4be1b 100644
+--- a/tools/stage1-kc/native-display/X1EPlatformShared.h
++++ b/tools/stage1-kc/native-display/X1EPlatformShared.h
+@@ -55,6 +55,10 @@ struct X1EPlatformShared {
+     void (*volatile wifiPostWakeFn)(void);
+     volatile uint32_t mxcUsers;         // who raised the mxc supply and has not given it back: 1 camera, 2 compute DSP
+     volatile uint32_t batterySaver;     // 1 while the battery saver is active: lower graphics clock, slower idle USB polling
++    // Pins on the interrupt that the keyboard and touchpad use (native-input). Set when that driver starts.
++    int  (*volatile pinWatchFn)(uint32_t pin, volatile uint32_t *regs, void (*fn)(void *), void *ctx);   // slot, or -1
++    bool (*volatile pinArmFn)(int slot, bool high);                                                      // call fn once when the pin has this level
++    void (*volatile pinOffFn)(int slot, bool release);
+ };
+ 
+ static inline X1EPlatformShared *x1ePlatformShared()
+diff --git a/tools/stage1-kc/native-display/test_medion_pins.cpp b/tools/stage1-kc/native-display/test_medion_pins.cpp
+new file mode 100644
+index 0000000..7264c7b
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_medion_pins.cpp
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "MedionPins.h"
++#include "X1ELid.h"
++#include "../native-input/X1ETlmmHidIrq.h"
++// The real interrupt code on pretended pins: the lid (1 = open) is moved at random moments; every move has to arrive, and quickly.
++static uint32_t regs[4]; static X1ETlmmIrqCore core; static bool fired, dead; static uint64_t ms;
++static void hit(void *) { fired = true; }
++static void pinIs(bool high) { regs[1] = high ? 2u | 1u : 0u; }
++static bool irq() { if (dead || !(regs[2] & 1u)) return false; if (((regs[2] >> 1) & 1u) != (regs[1] & 1u)) return false; regs[3] = 1u; return core.handleSummaryIrq(ms * 1000u) != 0u; }
++int main()
++{
++    for (int mode = 0; mode < 3; mode++) { // 0 interrupts work, 1 they never come, 2 they stop half way
++        core.reset(); regs[2] = 0x1234u << 8; dead = mode == 1; medionpins::Watch w; x1e_lid::State lid; srand(7);
++        bool pin = true; pinIs(pin); int slot = -1; uint64_t next = 0, moveAt = 3000, movedAt = 0, worst = 0, looks = 0, quietLooks = 0, sleepTo = 0, lastSleep = 0; int moves = 0, seen = 0; fired = false;
++        for (ms = 0; ms < 4000000u; ms++) {
++            if (mode == 2 && ms == 2000000u) dead = true;
++            if (ms == moveAt) { pin = !pin; pinIs(pin); moves++; movedAt = ms; moveAt = ms + 2000u + unsigned(rand()) % 20000u; if (!(rand() % 4)) { sleepTo = ms + 1500u; next = ms; } }
++            if (irq()) next = ms;
++            if (ms < next) continue;
++            looks++; if (ms > movedAt + 1500u && ms > sleepTo + 1500u) quietLooks++;
++            const bool sleeping = ms < sleepTo; if (sleeping) lastSleep = ms; (void)lastSleep;
++            const bool was = fired; fired = false;
++            if (slot >= 0) { core.disarmSlot(slot); if (sleeping) { core.unregisterSlot(slot); slot = -1; assert(regs[2] == 0x123400u); } }
++            const x1e_lid::Event e = x1e_lid::step(lid, regs[1] & 1u);
++            if (e != x1e_lid::kNone) { seen++; assert(lid.open == pin); if (ms - movedAt > worst) worst = ms - movedAt; }
++            const bool settled = (regs[1] & 1u) == (lid.open ? 1u : 0u) && !lid.streak;
++            uint32_t wait = medionpins::kLookMs;
++            if (w.look(settled, was, sleeping)) { if (slot < 0) slot = core.registerSlot(92u, regs, false, hit, nullptr); wait = w.armed(slot >= 0 && core.armSlotFor(slot, !lid.open, ms * 1000u)); }
++            next = ms + wait;
++        }
++        printf("mode %d: %d moves, %d seen, slowest %llu ms, %.2f looks a second (%.2f while nothing moves), missed %u\n", mode, moves, seen, (unsigned long long)worst, looks / 4000.0, quietLooks / 4000.0, w.misses);
++        assert(seen == moves && (mode ? w.misses == medionpins::kMisses && worst < 5400u : w.misses == 0u && worst <= 200u && looks < 4000u * 2u) && !core.stormTripped);
++    }
++    puts("pin tests passed");
++}
+diff --git a/tools/stage1-kc/native-input/SnapI2CHID.cpp b/tools/stage1-kc/native-input/SnapI2CHID.cpp
+index 119506f..4df8c7c 100644
+--- a/tools/stage1-kc/native-input/SnapI2CHID.cpp
++++ b/tools/stage1-kc/native-input/SnapI2CHID.cpp
+@@ -377,6 +377,33 @@ X1EHidIrqManager &X1EHidIrqManager::instance()
+     return gHidIrqMgr;
+ }
+ 
++/* Other pins on the same interrupt (lid and HDMI plug, native-display). Only when this driver uses it too: x1e-hid-irq=2. */
++static int pinWatch(uint32_t pin, volatile uint32_t *regs, void (*fn)(void *), void *ctx)
++{
++    X1EHidIrqManager &mgr = X1EHidIrqManager::instance();
++    mgr.ensureInit();
++    if (__atomic_load_n(&gHidIrqMode, __ATOMIC_ACQUIRE) != 2 || !mgr.ensureSpiAttached() || __atomic_load_n(&mgr.core.stormTripped, __ATOMIC_ACQUIRE)) return -1;
++    return mgr.registerPin(pin, regs, false, fn, ctx);
++}
++static bool pinArm(int slot, bool high)
++{
++    uint64_t abs;
++    clock_get_uptime(&abs);
++    return X1EHidIrqManager::instance().core.armSlotFor(slot, high, uptimeUs(abs));
++}
++static void pinOff(int slot, bool release)
++{
++    X1EHidIrqManager &mgr = X1EHidIrqManager::instance();
++    if (release) mgr.unregisterPin(slot);
++    else mgr.core.disarmSlot(slot);
++}
++static void pinPublish(X1EPlatformShared *shared)
++{
++    __atomic_store_n(&shared->pinOffFn, pinOff, __ATOMIC_RELEASE);
++    __atomic_store_n(&shared->pinArmFn, pinArm, __ATOMIC_RELEASE);
++    __atomic_store_n(&shared->pinWatchFn, pinWatch, __ATOMIC_RELEASE);
++}
++
+ class SnapI2CHIDDevice;
+ class SnapI2CHIDKeyboard;
+ class SnapI2CHIDPointer;
+diff --git a/tools/stage1-kc/native-input/SnapI2CHID/bus.cpp b/tools/stage1-kc/native-input/SnapI2CHID/bus.cpp
+index 49d1cb3..73ccbd9 100644
+--- a/tools/stage1-kc/native-input/SnapI2CHID/bus.cpp
++++ b/tools/stage1-kc/native-input/SnapI2CHID/bus.cpp
+@@ -296,6 +296,7 @@ void SnapI2CHIDBus::registerSleepHooks()
+     if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
+         __atomic_store_n(&shared->hidPreSleepFn, SnapI2CHIDBus::preSleepAll, __ATOMIC_RELEASE);
+         __atomic_store_n(&shared->hidPostWakeFn, SnapI2CHIDBus::postWakeAll, __ATOMIC_RELEASE);
++        pinPublish(shared);
+     }
+ }
+ 
+diff --git a/tools/stage1-kc/native-input/X1ETlmmHidIrq.h b/tools/stage1-kc/native-input/X1ETlmmHidIrq.h
+index 32d0e04..5e65bc9 100644
+--- a/tools/stage1-kc/native-input/X1ETlmmHidIrq.h
++++ b/tools/stage1-kc/native-input/X1ETlmmHidIrq.h
+@@ -95,7 +95,7 @@ static inline uint32_t x1e_tlmm_decide_timer_us(bool irq_active, bool needs_fast
+ 
+ class X1ETlmmIrqCore {
+ public:
+-    static constexpr int kMaxSlots = 4;
++    static constexpr int kMaxSlots = 6;
+     static constexpr uint32_t kConsecSpuriousLimit = 256u;
+     static constexpr uint32_t kWindowSpuriousLimit = 2000u;
+     static constexpr uint64_t kWindowUs            = 100000u;
+@@ -201,6 +201,20 @@ public:
+         return true;
+     }
+ 
++    /* For a pin whose two levels both mean something: wait until it has the given level. */
++    bool armSlotFor(int idx, bool high, uint64_t nowUs)
++    {
++        if (idx < 0 || idx >= kMaxSlots || !__atomic_load_n(&slots[idx].registered, __ATOMIC_ACQUIRE))
++            return false;
++        Slot &s = slots[idx];
++        s.activeLow = !high;
++        s.maskedCfg = x1e_tlmm_build_intr_cfg(s.origCfg, !high, false);
++        s.armedCfg = x1e_tlmm_build_intr_cfg(s.origCfg, !high, true);
++        s.regs[kX1ETlmmRegIntrCfg / 4u] = s.maskedCfg;      /* the new level first, then clear, then switch on */
++        x1e_tlmm_barrier();
++        return armSlot(idx, nowUs);
++    }
++
+     void disarmSlot(int idx)
+     {
+         if (idx < 0 || idx >= kMaxSlots)

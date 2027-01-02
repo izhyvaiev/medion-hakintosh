@@ -10,7 +10,7 @@ for f in "$T"/*.cpp "$T"/*.c; do n=$(basename "${f%.*}")
   echo $? > $D/$n.rc & done
 # tests that came with the changes of others
 for x in native-bt/test_bt_h4_dlc.c native-bt/test_bt_h4_madv.c native-video/test_vpu_idle_policy.cpp native-wifi/test_wifi_power_policy.cpp native-video/test_vpu33_hfi_host.c native-usb/test_hub_resume.cpp \
-  native-bt/test_bt_h4_ibs.c native-nvme/test_nvme_queue.cpp native-usb/test_usb_rx.cpp native-audio/test_audio_idle_policy.cpp native-display/test_core_span.cpp \
+  native-bt/test_bt_h4_ibs.c native-nvme/test_nvme_queue.cpp native-usb/test_usb_rx.cpp native-audio/test_audio_idle_policy.cpp native-display/test_core_span.cpp native-display/test_{typec_dp,medion_ext,medion_pins,dp_sound}.cpp \
   native-display/test_cursor_interaction.cpp native-gpu/test_gpu_{ring_deps,route2,saver}.cpp native-gpu/test_scanout_fences.cpp native-input/test_trackpad.cpp \
   native-video/test_video_clock.cpp native-wifi/test_{awdl_idle_ps,wifi_join_coverage,wifi_quality,wifi_scan_cache_notify}.cpp; do n=$(basename "${x%.*}")
   ( cd "$K/${x%/*}"; S="-g -O1 -fsanitize=address,undefined -I."; case $n in test_bt*) S="$S X1EBtH4.c";; test_vpu33*) S="$S X1EVpu33Hfi.c";; test_trackpad) S="$S -x c hid-mt2.c hid-ptp.c";; esac

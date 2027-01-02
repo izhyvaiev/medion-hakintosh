@@ -49,6 +49,8 @@ Applied by `scripts/build/apply-patches.sh` to fixed versions: Snapdragon-Hackin
 | 0041 Bluetooth after sleep | Bluetooth was sometimes dead after waking | The chip may fall asleep unheard. Now it is woken before the first command, and started again if it stays silent | |
 | 0042 after measuring | The resting webcam did not come back after sleep | The webcam never rests. Sets the defaults named above | |
 | 0043 light sensor | The brightness changed by itself: 95 to 60 % after the start, 28 % after sleep | macOS was told about a light sensor that this laptop does not have and that always said 200 lux. Now it is announced after a first real reading | |
+| 0044 external screens | HDMI and USB-C screens stay dark | Link, second framebuffer and refresh rates from upstream; new: HDMI, USB-C with two lanes, sound, sleep. See [external-screens.md](external-screens.md). Needs sound plug-in 2.4 or newer | `x1e-ext=0` |
+| 0045 events | Lid and HDMI plug were read 20 times a second, the sound plug-in asked 5 times a second | Interrupts, with a look every 5 s. The plug-in (2.5) waits in the kernel | |
 
 ### The webcam, three causes in a row
 

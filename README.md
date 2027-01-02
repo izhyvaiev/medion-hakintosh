@@ -28,8 +28,10 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Netflix | ⚠️ | In Vivaldi. Not in Safari (error S7706), and there is no plan to change that |
 | Sleep, closing the lid | ✅ | Closed lid sleeps at about 0.54 W, opening it wakes. Windows needs 0.2 W, see [sleep](docs/sleep.md) |
 | Fingerprint reader | ✅ | `sudo` and the lock screen by touch, also with a finger stored in Windows. Not Touch ID, see [fingerprint](docs/fingerprint.md) |
-| HDMI, external screens, USB4/Thunderbolt, NPU, AirDrop, network shares (SMB, NFS) | ❔ | Not tested on this laptop |
-| macOS updates, Apple Account | ⛔ | Keep updates off: the kernel only fits this exact build. Signing in is not tested |
+| External screen over HDMI or USB-C | ✅ | Picture and sound, one external screen at a time. HDMI 3840x2160 at 60 Hz, a USB-C adapter at 30 Hz. See [external screens](docs/external-screens.md) |
+| Apple Account | ✅ | Signing in works |
+| USB4/Thunderbolt, NPU, AirDrop, network shares (SMB, NFS) | ❔ | Not tested on this laptop |
+| macOS updates | ⛔ | Keep them off: the kernel only fits this exact build |
 
 ## Where to start
 
@@ -39,7 +41,7 @@ This repository is the reference for owners of this laptop: what works, how to i
 4. [After the first start](docs/after-install.md): Wi-Fi, sound, Bluetooth, headphones, webcam
 5. [Troubleshooting](docs/troubleshooting.md): symptoms, causes and fixes
 
-For more depth: [Power saving](docs/power.md) · [Sleep](docs/sleep.md) · [Fingerprint reader](docs/fingerprint.md) · [What each patch does](docs/patches.md) · [Changing the kernel](docs/development.md) · [What went back to the original projects](docs/upstream.md)
+For more depth: [Power saving](docs/power.md) · [Sleep](docs/sleep.md) · [Fingerprint reader](docs/fingerprint.md) · [External screens](docs/external-screens.md) · [What each patch does](docs/patches.md) · [Changing the kernel](docs/development.md) · [What went back to the original projects](docs/upstream.md)
 
 You also need a Mac with Apple silicon for a few hours to make the macOS disk image. No ready-made images or kernels are offered here: they contain Apple's files, and every kernel is built for the disk positions of one particular laptop. **Never start a kernel somebody else built.**
 

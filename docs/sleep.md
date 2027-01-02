@@ -25,7 +25,9 @@ The long test ran on a kernel with extra measuring code and the same settings. T
 
 After every sleep the picture, sound, Bluetooth, webcam, USB and Wi-Fi came back; Wi-Fi needs 5 to 8 s.
 
-**Not tested:** a disk or stick plugged in during sleep, more than six hours at a time, external screens.
+**Not tested:** a disk or stick plugged in during sleep, more than six hours at a time.
+
+With an external screen connected, sleep from the menu works and the screen comes back. An earlier version restarted the laptop once when a timer woke it with a screen connected; that is corrected in patch 0044, but not tried again.
 
 ## What made the difference
 

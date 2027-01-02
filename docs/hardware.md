@@ -19,6 +19,7 @@ Measured on one MEDION 14 S1 Elite with 32 GB, mostly from a live Ubuntu session
 | Light sensor | None; Windows finds none either |
 | Battery | 49 Wh |
 | Ports | One USB-C (also the charger), two USB-A, HDMI, headphone jack. The right USB-A port is behind an internal hub (`05e3:0610` for USB 2, `05e3:0626` for USB 3) together with the fingerprint reader, the left one has its own line |
+| Screen outputs | USB-C: PS8830 retimer, QMP PHY `fd5000`, DP0, INTF_0. HDMI: CS5263 DisplayPort bridge without retimer on QMP PHY `fdf000`, DP2, INTF_6, plug detect GPIO 126 |
 
 ## Is yours the same?
 

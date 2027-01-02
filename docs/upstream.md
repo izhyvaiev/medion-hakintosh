@@ -21,6 +21,8 @@ Not offered:
 - **Video (0012, 0014 to 0016):** in daily use on the Medion since 29 December 2026, not offered yet.
 - **Mice behind a USB 2 hub (0022):** not offered yet, but the fault is in the shared code and affects every laptop with an internal hub.
 - **Sleep (0018 to 0021, 0023, kernel/0003 and 0005):** mostly the work of others for the Yoga and the Acer. New here are the USB part, the empty USB-C port and the Medion wiring. Not offered yet.
+- **External screens (0044):** the basis is upstream's own work. New here are HDMI, two lanes with USB 3, the connection service in the kernel, and the sound. Not offered yet.
+- **Events instead of looking (0045):** not offered yet.
 - **Best fit (macos-droidvm):** only helps this set of drivers.
 
 Patches 0025, 0026, 0030 to 0032 and 0034 to 0040, kernel/0006, 0007, 0009 and ath12kwifi/0004 to 0007 came **from** these projects and are only adapted here. Offered since 1 January 2027: the SSD fix 0024 ([#263](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/263)), the light sensor 0043 ([#264](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/264)) and a link to this port ([#265](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/265)). Bluetooth after sleep (0041) belongs to our sleep code, so it is not useful there.

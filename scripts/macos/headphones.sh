@@ -27,7 +27,7 @@ echo "Waiting for sound to start"; for i in $(seq 1 60); do sysctl -n debug.x1e_
 log "start: $(sysctl -n debug.x1e_audio_status)"
 
 NEW=no
-if ! /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' $D/Contents/Info.plist 2>/dev/null | grep -qx 2.1; then
+if ! /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' $D/Contents/Info.plist 2>/dev/null | grep -qx 2.5; then
   echo "Installing the new sound plug-in"
   NEW=yes
   T=$(mktemp -d /tmp/x1e-hal.XXXXXX)

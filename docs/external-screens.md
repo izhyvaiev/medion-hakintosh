@@ -7,6 +7,8 @@ Plug the screen in after the login. The picture comes after a few seconds, and t
 | HDMI, a 4K television | 3840x2160 at 60 Hz | ✅ |
 | USB-C to HDMI adapter, the same television | 3840x2160 at 30 Hz | ✅ |
 
+USB 3 works next to the picture: a stick in the adapter's USB port connects at 5 Gbit/s with the plug either way round.
+
 ## Limits
 
 - **One external screen at a time.** Two would need a second display path in the driver.
@@ -19,6 +21,7 @@ Plug the screen in after the login. The picture comes after a few seconds, and t
 - A screen that is already plugged in when the laptop starts. An earlier version stayed dark there; patch 0044 stops the picture of the firmware first. If yours stays dark, unplug it and plug it in again.
 - Waking by a timer while a screen is connected, see [sleep](sleep.md).
 - A screen directly on USB-C, without an adapter.
+- Plugging in a screen that is switched off. This could restart the laptop; patch 0046 removes the known cause.
 
 ## When it does not work
 
@@ -36,6 +39,6 @@ If the laptop's own sound devices disappear together with a screen, the sound pl
 1. **Plug.** USB-C reports come from the power controller (PAN messages). HDMI has a pin, GPIO 126, that raises an interrupt.
 2. **Link.** A thread in the kernel (`MedionExternal.h`) trains the link and tries the modes of the screen from fast to slow. After three failures it waits for the next plug event.
 3. **HDMI** is a DisplayPort output with a converter chip that needs no driver. Its PHY has power only while a screen is connected.
-4. **USB-C.** With two lanes, the USB half of the PHY keeps running. It is reset only when the plug sits the other way round, and its settings are put back afterwards.
+4. **USB-C.** With two lanes, the USB half of the PHY keeps running. It is reset only when the plug sits the other way round, and its settings are put back afterwards. The picture writes only to its own transmitter.
 5. **Sound** goes through the sound processor's DisplayPort output. A sound plug-in hands macOS the name of the device, and macOS **releases** that text after reading it: a text made at run time needs a reference for every answer, otherwise the whole plug-in crashes.
 6. **Sleep.** The screen is given back first, so that the laptop sleeps as deeply as without one, and is connected again after waking.

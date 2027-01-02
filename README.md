@@ -20,7 +20,7 @@ This repository is the reference for owners of this laptop: what works, how to i
 | Speakers, built-in microphones | ✅ | Microphone quality is average |
 | Headphone jack with headset microphone | ✅ | Own driver, separate devices, switches when plugged in. About 10 ms from microphone to ear |
 | Webcam | ✅ | Own fix. The laptop has a hardware switch that hides the camera completely |
-| USB-A (both), USB-C, USB sticks, mouse | ✅ | |
+| USB-A (both), USB-C, USB sticks, mouse | ✅ | A USB-C SSD connects at 10 Gbit/s with the plug either way round |
 | Keyboard, touchpad gestures | ✅ | A firm press is a left click, bottom right or two fingers is a right click |
 | Battery level, power saving | ✅ | Empty desktop 5.9 W, YouTube in 1080p 8.3 to 10 W depending on the brightness (24.7 W without the patches), see [power](docs/power.md) |
 | Clock | ✅ | Read from the hardware clock |

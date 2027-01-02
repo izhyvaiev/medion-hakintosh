@@ -51,6 +51,8 @@ Applied by `scripts/build/apply-patches.sh` to fixed versions: Snapdragon-Hackin
 | 0043 light sensor | The brightness changed by itself: 95 to 60 % after the start, 28 % after sleep | macOS was told about a light sensor that this laptop does not have and that always said 200 lux. Now it is announced after a first real reading | |
 | 0044 external screens | HDMI and USB-C screens stay dark | Link, second framebuffer and refresh rates from upstream; new: HDMI, USB-C with two lanes, sound, sleep. See [external-screens.md](external-screens.md). Needs sound plug-in 2.4 or newer | `x1e-ext=0` |
 | 0045 events | Lid and HDMI plug were read 20 times a second, the sound plug-in asked 5 times a second | Interrupts, with a look every 5 s. The plug-in (2.5) waits in the kernel | |
+| 0046 screen that does not answer | The laptop could restart at once, without a log, when a screen was off or asleep while plugging in | Registers of the link are touched only while their clock runs. By happyme531, from [#270](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/270) | |
+| 0047 plug direction | USB 3 only with the USB-C plug one way round | PHY and retimer are set to the direction right after plugging in; the USB half stays untouched next to a picture. By happyme531, from [#271](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/271) | `debug.medion_usb_turn=0` |
 
 ### The webcam, three causes in a row
 
